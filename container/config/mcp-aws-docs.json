@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "aws_docs": {
+      "command": "/app/.venv/bin/awslabs.aws-documentation-mcp-server",
+      "args": [],
+      "env": {
+        "AWS_DOCUMENTATION_PARTITION": "aws",
+        "FASTMCP_LOG_LEVEL": "ERROR"
+      }
+    }
+  }
+}

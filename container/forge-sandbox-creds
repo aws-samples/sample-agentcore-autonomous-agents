@@ -1,0 +1,58 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT-0
+# Mint short-lived credentials for the sandbox account (ADR-0009). Usage, from a job:
+#
+#   eval "$(forge-sandbox-creds)"
+#
+# Prints a single `source <path>` line on stdout — nothing else ever goes to stdout, so the
+# output is safe to eval. The credential VALUES are written to a private 0600 file and never
+# appear on stdout, so they cannot land in the job transcript, the event log, or shell history
+# (threat-model T013). Everything diagnostic goes to stderr.
+#
+# Why a script and not "use the aws CLI": the harness images deliberately do not ship the AWS
+# CLI (it is another 100+ MB against AgentCore's 2 GB image ceiling and an invitation to use the
+# runtime role for the job's own ends), but they all carry the forge's venv with boto3 — so the
+# venv python is the one assume-role mechanism that exists identically in all three images.
+#
+# When FORGE_SANDBOX_ROLE_ARN is empty there is no sandbox account configured for this stage and
+# this helper fails closed: it must never fall back to the runtime role's own credentials, which
+# belong to the platform account (ADR-0005 boundary 3).
+set -eu
+
+if [ -z "${FORGE_SANDBOX_ROLE_ARN:-}" ]; then
+  echo "forge-sandbox-creds: no sandbox configured for this stage" >&2
+  echo "FORGE_SANDBOX_ROLE_ARN is empty, so there is no AWS account this job may deploy into." >&2
+  echo "Verify your work with the repository's own test suite instead." >&2
+  exit 1
+fi
+
+# 3600s (1 hour) is the default session duration and the sandbox role's maximum; a job that
+# outlives it reruns this helper. Session name "forge-job" is what CloudTrail in the sandbox
+# account shows for every agent action.
+exec /app/.venv/bin/python - "${FORGE_SANDBOX_ROLE_ARN}" <<'PY'
+import os
+import shlex
+import sys
+import tempfile
+
+import boto3
+
+credentials = boto3.client("sts").assume_role(
+    RoleArn=sys.argv[1],
+    RoleSessionName="forge-job",
+    DurationSeconds=3600,
+)["Credentials"]
+# Write the export lines to a private file and print only `source <path>`. mkstemp creates the
+# file 0600 and owned by the agent — the same principal the credentials belong to — so sourcing
+# it sets the environment without ever putting the secret values on stdout, where they would be
+# captured in the eval's own transcript line (threat-model T013).
+fd, path = tempfile.mkstemp(prefix="forge-sandbox-", suffix=".env")
+with os.fdopen(fd, "w") as handle:
+    handle.write(
+        f"export AWS_ACCESS_KEY_ID={shlex.quote(credentials['AccessKeyId'])}\n"
+        f"export AWS_SECRET_ACCESS_KEY={shlex.quote(credentials['SecretAccessKey'])}\n"
+        f"export AWS_SESSION_TOKEN={shlex.quote(credentials['SessionToken'])}\n"
+    )
+sys.stdout.write(f"source {shlex.quote(path)}\n")
+sys.stderr.write(f"forge-sandbox-creds: wrote 1h sandbox credentials to {path}\n")
+PY

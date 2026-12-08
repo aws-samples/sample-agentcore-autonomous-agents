@@ -40,6 +40,41 @@ GitHub provides additional document on [forking a repository](https://help.githu
 [creating a pull request](https://help.github.com/articles/creating-a-pull-request/).
 
 
+## Development setup
+
+Three test suites, three roots:
+
+```bash
+# Platform (CDK stacks, container runner, Lambdas), from the repo root:
+python3 -m venv .venv && .venv/bin/pip install -e ".[dev]"
+.venv/bin/pytest tests -q
+.venv/bin/ruff check container lambdas infra tests sandbox
+.venv/bin/mypy container lambdas infra
+
+# CLI, from cli/:
+python3 -m venv .venv && .venv/bin/pip install -e ".[dev]"
+.venv/bin/pytest tests -q
+.venv/bin/ruff check forge_cli tests
+.venv/bin/mypy forge_cli
+
+# Dashboard, from web/:
+npm ci
+npm run build
+```
+
+## Rules the CI enforces
+
+- Every test suite passes; `ruff` and `mypy` are clean.
+- No AWS account id, region literal, or live endpoint committed anywhere (ADR-0001). The tree
+  must deploy into any account unchanged.
+- No secrets, ever, including in tests: use obviously-fake sentinels and add them to
+  `.gitleaks.toml` with a comment saying what they prove.
+- Changes to wire shapes, status enums, or the outcome protocol update
+  [docs/CONTRACT.md](docs/CONTRACT.md) in the same pull request. The
+  [ADRs](docs/adr/) record the design decisions a change has to fit.
+- Inclusive language throughout (allowlist/denylist, primary/replica).
+
+
 ## Finding contributions to work on
 Looking at the existing issues is a great way to find something to contribute on. As our projects, by default, use the default GitHub issue labels (enhancement/bug/duplicate/help wanted/invalid/question/wontfix), looking at any 'help wanted' issues is a great place to start.
 

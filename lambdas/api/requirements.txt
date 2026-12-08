@@ -1,0 +1,26 @@
+# Runtime dependencies for the job API Lambda bundle (infra/stacks/api_stack.py bundles this
+# directory with `pip install -r requirements.txt`).
+#
+# Pinned exactly, including transitives, so a redeploy months from now produces the same bundle
+# and a CVE bump is a reviewable one-line diff rather than a silent resolver change.
+#
+# boto3/botocore are deliberately absent: the Python 3.12 Lambda runtime ships them, and
+# bundling a second copy only inflates the package and the cold start.
+
+aws-lambda-powertools==3.37.0
+# Tracer's provider. Powertools imports the X-Ray SDK lazily, so it has to be bundled explicitly
+# rather than pulled in by the base package.
+aws-xray-sdk==2.15.0
+wrapt==2.5.1
+
+pydantic==2.14.1
+pydantic-core==2.50.1
+annotated-types==0.8.0
+typing-extensions==4.16.0
+
+# GitHub App JWT minting for the resume-ambiguity guard, GET /prs, and the webhook ingress
+# (docs/CONTRACT.md §6.1/§6.2). PyJWT needs the crypto extra for RS256.
+PyJWT==2.10.1
+cryptography==46.0.7
+cffi==2.1.1
+pycparser==2.22

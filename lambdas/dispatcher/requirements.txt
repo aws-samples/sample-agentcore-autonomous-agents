@@ -1,0 +1,5 @@
+# The [tracer] extra pulls aws-xray-sdk, which Powertools' Tracer imports at module load even
+# when tracing is off. Without it the function dies at INIT with Runtime.ImportModuleError —
+# found on the first real job (2026-10-24), invisible to unit tests because they import the
+# source tree, not the built bundle.
+aws-lambda-powertools[tracer]==3.22.0

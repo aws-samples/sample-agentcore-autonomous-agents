@@ -1,0 +1,36 @@
+# SPDX-License-Identifier: MIT-0
+# `forge plan examples/plan.example.yaml` — fan out independent jobs in one command.
+#
+# Everything in `defaults:` is inherited by every job and can be overridden per job.
+# Each job gets its OWN session key unless you name one, so concurrent jobs never share a
+# resume thread (which is what makes a later `--resume` unambiguous — CONTRACT §6.1).
+#
+# Validate first:  forge plan examples/plan.example.yaml --dry-run
+# Then track it:   forge list --plan <planId>
+
+defaults:
+  harness: claude
+  repo: myorg/sales-agent
+  base: main
+  maxBudget: 3
+
+jobs:
+  - name: python-pins
+    prompt: >
+      Update every Lambda function still pinned below Python 3.13 to 3.14, adjust the CDK
+      runtime constants, and run the test suite. Report which functions changed.
+
+  - name: model-ids
+    prompt: >
+      Replace end-of-life model ids with their current equivalents in the agent configuration.
+      Do not change prompt text or behaviour; only the model identifiers.
+    # A deliberate thread name, so a follow-up `--resume --session-key` is predictable:
+    sessionKey: model-migration
+
+  - name: coverage
+    # Briefs live in the target repo at .forge/briefs/<name>.md and are the reviewable
+    # source of truth for recurring work (CONTRACT §4.1).
+    brief: test-coverage
+    vars:
+      area: webhook handling
+    maxBudget: 5

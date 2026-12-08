@@ -1,0 +1,153 @@
+# SPDX-License-Identifier: MIT-0
+# Kiro CLI harness image.
+#
+# ARM64 only — AgentCore Runtime is Graviton and an x86 image will not start.
+# The aarch64 glibc build needs glibc >= 2.34; Debian 12 (bookworm, the base of
+# python:3.12-slim) ships 2.36, so the non-musl archive is correct here. Switch to the `-musl`
+# archive only if you rebase onto Alpine or an older glibc.
+#
+# Kiro never needed npm to install, so unlike the other two images this one lost no weight from
+# the native-installer change. It gains Node for the same reason they keep it: a *job* may need
+# to run `npm test` on the repository it was given, and harness choice must not change what a
+# job can build. All three images therefore carry the same toolchain.
+
+FROM --platform=linux/arm64 public.ecr.aws/docker/library/python:3.12.12-slim AS harness
+# `latest` is the only published path for the versioned archive; pin by vendoring a specific
+# archive URL here when you need reproducible images.
+ARG KIRO_ARCHIVE_URL=https://desktop-release.q.us-east-1.amazonaws.com/latest/kirocli-aarch64-linux.zip
+# Supply-chain pin (threat-model M026/T017): when set, the downloaded zip must hash to this
+# value or the build fails. Empty (the default) skips the check so an unpinned first build still
+# works; set it alongside a versioned KIRO_ARCHIVE_URL for reproducible images.
+ARG KIRO_ARCHIVE_SHA256=""
+# The WHOLE bin/ directory ships, not just `kiro-cli`: it is a launcher that spawns sibling
+# binaries (`kiro-cli-chat`, `kiro-cli-term`) from its own directory. Installing the single
+# file made every job die in seconds with "error: failed to launch kiro-cli-chat" — found by
+# the first real Kiro job (2026-10-26).
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends curl ca-certificates unzip \
+ && rm -rf /var/lib/apt/lists/* \
+ && curl -fsSLo /tmp/kirocli.zip "${KIRO_ARCHIVE_URL}" \
+ && if [ -n "${KIRO_ARCHIVE_SHA256}" ]; then \
+      echo "${KIRO_ARCHIVE_SHA256}  /tmp/kirocli.zip" | sha256sum -c -; \
+    else echo "WARNING: KIRO_ARCHIVE_SHA256 unset; kiro archive not checksum-verified" >&2; fi \
+ && unzip -q /tmp/kirocli.zip -d /tmp/kiro \
+ && mkdir -p /out \
+ && cp -R /tmp/kiro/kirocli/bin/. /out/ \
+ && chmod 0755 /out/* \
+ && rm -rf /tmp/kirocli.zip /tmp/kiro \
+ && /out/kiro-cli --version
+
+FROM --platform=linux/arm64 public.ecr.aws/docker/library/python:3.12.12-slim AS node
+ARG NODE_VERSION=22.22.2
+ARG NODE_ALT_VERSION=24.13.0
+ARG CDK_CLI_VERSION=2
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends curl ca-certificates xz-utils \
+ && rm -rf /var/lib/apt/lists/* \
+ && curl -fsSLo /tmp/node.tar.xz \
+      "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-arm64.tar.xz" \
+ && mkdir -p /opt/node \
+ && tar -xJf /tmp/node.tar.xz -C /opt/node --strip-components=1 \
+ && rm -f /tmp/node.tar.xz /opt/node/CHANGELOG.md /opt/node/README.md /opt/node/LICENSE \
+ && rm -rf /opt/node/include /opt/node/share/doc /opt/node/share/man \
+ # Second node line (CONTRACT §4.1 toolchain): some target repos pin node 24. Parked under
+ # /opt/node24, NOT on PATH — node 22 LTS stays the default; a job that needs 24 calls
+ # /opt/node24/bin/node explicitly (the generated AGENTS.md says so).
+ && curl -fsSLo /tmp/node24.tar.xz \
+      "https://nodejs.org/dist/v${NODE_ALT_VERSION}/node-v${NODE_ALT_VERSION}-linux-arm64.tar.xz" \
+ && mkdir -p /opt/node24 \
+ && tar -xJf /tmp/node24.tar.xz -C /opt/node24 --strip-components=1 \
+ && rm -f /tmp/node24.tar.xz /opt/node24/CHANGELOG.md /opt/node24/README.md /opt/node24/LICENSE \
+ && rm -rf /opt/node24/include /opt/node24/share/doc /opt/node24/share/man \
+ # The CDK CLI, so `cdk synth -c "aws:cdk:bundling-stacks=[]"` works in-job (ADR-0010 layer 1).
+ && PATH="/opt/node/bin:$PATH" npm install -g --no-fund --no-audit "aws-cdk@${CDK_CLI_VERSION}" \
+ && PATH="/opt/node/bin:$PATH" npm cache clean --force
+
+# uv plus the extra CPython interpreters target repos declare (CONTRACT §4.1: the runner puts
+# the declared interpreter first on PATH when the image carries it). Field finding 2026-10-28:
+# target repos run 3.14 Lambdas while every test executed on the image's 3.12 — silently.
+FROM --platform=linux/arm64 public.ecr.aws/docker/library/python:3.12.12-slim AS pythons
+RUN pip install --no-cache-dir "uv>=0.9,<0.10"
+ENV UV_PYTHON_INSTALL_DIR=/opt/uv/python
+RUN uv python install 3.13 3.14 \
+ && mkdir -p /opt/uv/bin \
+ && ln -s "$(uv python find 3.13)" /opt/uv/bin/python3.13 \
+ && ln -s "$(uv python find 3.14)" /opt/uv/bin/python3.14
+
+FROM --platform=linux/arm64 public.ecr.aws/docker/library/python:3.12.12-slim AS deps
+WORKDIR /app
+RUN python -m venv /app/.venv
+ENV PATH="/app/.venv/bin:$PATH"
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
+# Docs-only AWS-documentation MCP server (ADR-0007), pinned exactly: baked into the venv so job
+# startup needs no network fetch (no uvx-at-runtime). Stdio transport, no AWS credentials —
+# API-access MCP is deliberately deferred to the sandbox-account work (ADR-0005 boundary 3).
+RUN pip install --no-cache-dir awslabs.aws-documentation-mcp-server==1.2.3
+
+FROM --platform=linux/arm64 public.ecr.aws/docker/library/python:3.12.12-slim AS final
+
+ENV PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PIP_NO_CACHE_DIR=1 \
+    DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends \
+      git curl ca-certificates zstd tar ripgrep \
+ && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+ENV PATH="/app/.venv/bin:/opt/node/bin:/opt/kiro:$PATH"
+COPY --from=node /opt/node /opt/node
+COPY --from=node /opt/node24 /opt/node24
+COPY --from=pythons /usr/local/bin/uv /usr/local/bin/uv
+COPY --from=pythons /opt/uv /opt/uv
+# The extra interpreters resolve by name; the runner's per-job PATH shim makes the declared one
+# the default `python3` (container/forge/runner.py::_select_interpreter).
+RUN ln -s /opt/uv/bin/python3.13 /usr/local/bin/python3.13 \
+ && ln -s /opt/uv/bin/python3.14 /usr/local/bin/python3.14
+# All of Kiro's binaries land together in /opt/kiro, and the DIRECTORY goes on PATH rather
+# than symlinking the launcher alone: the API-key auth path resolves `kiro-cli-chat` via PATH
+# (the browser-auth path resolves it relative to the real binary — the asymmetry cost a second
+# failed deploy, 2026-10-26). PATH is extended in the ENV below.
+COPY --from=harness /out /opt/kiro
+COPY --from=deps /app/.venv /app/.venv
+COPY forge ./forge
+COPY harness ./harness
+COPY server.py ./server.py
+COPY forge-askpass /usr/local/bin/forge-askpass
+# Sandbox-account credential helper (ADR-0009): agents run `eval "$(forge-sandbox-creds)"` to
+# assume the sandbox role. Inert (exit 1 with a clear message) when no sandbox is configured.
+COPY forge-sandbox-creds /usr/local/bin/forge-sandbox-creds
+RUN chmod 0755 /usr/local/bin/forge-askpass /usr/local/bin/forge-sandbox-creds
+
+# KIRO_HOME relocates sessions, settings and sign-ins. It must be an absolute path and must not
+# be a filesystem root, the home directory, or an ancestor of it — Kiro silently falls back to
+# ~/.kiro in those cases, which would leave session state outside the checkpointed directory.
+# KIRO_SKIP_BINARY_PINNING avoids a per-session copy of the binary in a storage-tight container.
+ENV KIRO_HOME=/state/kiro \
+    KIRO_SKIP_BINARY_PINNING=1 \
+    FORGE_HARNESS=kiro \
+    UV_PYTHON_INSTALL_DIR=/opt/uv/python \
+    FORGE_TOOLCHAIN="python 3.12 (default), 3.13 and 3.14 (auto-selected from .python-version/requires-python); node 22 (default) and 24 (/opt/node24/bin/node); aws-cdk CLI; uv; git; ripgrep"
+
+# Docs-only MCP config (ADR-0007), same server as config/mcp-aws-docs.json names for the other
+# two harnesses; Kiro reads it from KIRO_HOME/settings/mcp.json. Baking it under /state/kiro is
+# safe across resumes: session restore extracts the checkpoint tarball *over* /state/kiro
+# without clearing it, and the baked file is swept into the first checkpoint anyway, so it
+# survives both a fresh container and a restored one.
+COPY config/mcp-aws-docs.json /state/kiro/settings/mcp.json
+
+RUN useradd --create-home --uid 1001 forge \
+ && mkdir -p /workspace /state/kiro \
+ && chown -R forge:forge /workspace /state /app
+USER forge
+
+EXPOSE 8080
+# CKV_DOCKER_2: a container-level liveness probe. AgentCore Runtime polls /ping itself, so this
+# duplicates the platform check, but it makes the image self-describing wherever else it runs.
+HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 \
+  CMD ["python3", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8080/ping', timeout=4).status == 200 else 1)"]
+
+CMD ["uvicorn", "server:app", "--host", "0.0.0.0", "--port", "8080", "--timeout-keep-alive", "75"]

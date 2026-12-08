@@ -1,0 +1,88 @@
+# SPDX-License-Identifier: MIT-0
+[project]
+name = "sample-agentcore-autonomous-agents-cli"
+version = "0.1.0"
+description = "Sample CLI for the AgentCore autonomous-agents sample: submit and watch development jobs"
+readme = "README.md"
+requires-python = ">=3.12"
+license = { text = "MIT-0" }
+dependencies = [
+    # boto3/botocore: SSM discovery of the deployed API URL (CONTRACT §1), the credential
+    # provider chain, and botocore.auth.SigV4Auth — which is what signs every API call now
+    # that the API authorizes with IAM (CONTRACT §6). No separate signing library: the
+    # credential resolution and the signature have to come from the same place or an SSO
+    # refresh mid-session signs with stale keys.
+    "boto3>=1.40.0",
+    # httpx: one connection-pooled, timeout-by-default HTTP client for the API (CONTRACT §6).
+    "httpx>=0.28.0",
+    # pydantic v2: the API's JSON becomes typed models, so a contract drift fails loudly here
+    # rather than as an AttributeError three frames deeper.
+    "pydantic>=2.11.0",
+    # PyYAML: `forge plan` reads a YAML (or JSON — YAML is a superset) fan-out file.
+    "PyYAML>=6.0",
+    # rich: progress rendering for `run --watch` and tables for `list` / `harnesses`.
+    "rich>=13.9.0",
+    # typer chosen over stdlib argparse: `forge` is a multi-command CLI whose options are
+    # repeated across six subcommands. Typer derives the parser from typed signatures, so the
+    # option types in the code and the `--help` text cannot drift apart, and its click
+    # foundation already exits 2 on usage errors — exactly the code this CLI documents.
+    "typer>=0.15.0",
+    # PyJWT[crypto]: `forge configure --git` in GitHub App mode signs a short-lived RS256 app
+    # JWT to validate the appId/installationId/private key against GET /app before storing
+    # (CONTRACT §9.1 rule 4). The [crypto] extra brings cryptography, which also parses the
+    # operator's .pem so an unusable key is refused before anything is written.
+    "PyJWT[crypto]>=2.10.0",
+    # Floor, not a feature need: GHSA-r6ph-v2qm-q3c2 (subgroup attack on SECT curves)
+    # is fixed in 46.0.5; without this floor the resolver may settle on a vulnerable release.
+    "cryptography>=46.0.5",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.3.0",
+    "pytest-cov>=6.0.0",
+    # moto gives `forge configure` real SSM parameters and real Secrets Manager secrets, so the
+    # merge-don't-overwrite and tagging behaviour is asserted against state, not against mocks.
+    "moto[secretsmanager,ssm]>=5.0.0",
+    # respx mocks at the httpx transport layer, so tests exercise the real retry/timeout code.
+    "respx>=0.22.0",
+    "ruff>=0.9.0",
+    "mypy>=1.14.0",
+]
+
+[project.scripts]
+forge = "forge_cli.main:main"
+
+[build-system]
+requires = ["setuptools>=75.0"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+packages = ["forge_cli"]
+# The dashboard bundle ships inside the distribution rather than being fetched at runtime
+# (CONTRACT §8.1), so `forge dashboard` on a plane serves the same files as `forge dashboard`
+# in an office and nothing is downloaded from the internet to be executed in a browser.
+include-package-data = true
+
+[tool.setuptools.package-data]
+# `npm run build` in web/ writes the Vite output here; the glob is recursive so a nested
+# assets/ directory is included without listing every hashed filename.
+forge_cli = ["web/*", "web/**/*"]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "W", "B", "UP"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+filterwarnings = ["error::DeprecationWarning:forge_cli.*"]
+
+[tool.mypy]
+python_version = "3.12"
+warn_return_any = true
+warn_unused_configs = true
+# boto3/botocore ship no py.typed marker; first-party modules are still fully checked.
+ignore_missing_imports = true

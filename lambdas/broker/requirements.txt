@@ -1,0 +1,9 @@
+# Runtime dependencies for the git credential broker (infra/stacks/runtime_stack.py bundles
+# this directory with `pip install -r requirements.txt`). Pinned exactly, including transitives,
+# for the same reason as lambdas/api/requirements.txt. boto3/botocore come with the runtime.
+
+# GitHub App JWT minting (RS256 needs the crypto extra).
+PyJWT==2.10.1
+cryptography==46.0.7
+cffi==2.1.1
+pycparser==2.22

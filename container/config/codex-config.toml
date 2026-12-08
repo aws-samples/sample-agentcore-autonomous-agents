@@ -1,0 +1,41 @@
+# SPDX-License-Identifier: MIT-0
+# Baked Codex defaults for unattended container runs.
+#
+# These are defaults, not policy: the adapter still passes the equivalent flags explicitly on
+# every invocation so a job's behaviour is visible in its recorded argv rather than depending on
+# an image's config file. Keeping both in sync is intentional belt-and-braces.
+
+# `never` means Codex does not pause for approval — correct here because there is no human on
+# the other end. The container boundary and the runtime's IAM role are what actually constrain
+# the agent, not an approval prompt (see docs/adr/0005-autonomy-boundaries.md).
+approval_policy = "never"
+
+# Writes are confined to the cloned workspace. `danger-full-access` is deliberately NOT used:
+# the harness has no business writing outside the repository it was given.
+sandbox_mode = "workspace-write"
+
+[sandbox_workspace_write]
+writable_roots = ["/workspace", "/state/codex"]
+# Network access is required: the agent installs dependencies and reads documentation.
+network_access = true
+
+[history]
+# The durable transcript is the JSONL stream we capture and archive to S3; a second copy inside
+# the container adds disk pressure without adding information.
+persistence = "none"
+
+# Docs-only AWS-documentation MCP server (ADR-0007): lets the agent look up current AWS APIs
+# instead of trusting training data. It reads public documentation over HTTPS and holds NO AWS
+# credentials — an API-access MCP server is deliberately deferred until the sandboxAccount
+# boundary exists (ADR-0005 boundary 3). The command is the console script of the pinned PyPI
+# package `awslabs.aws-documentation-mcp-server`, installed into /app/.venv by the image's deps
+# stage, named by absolute path so it resolves from the image rather than from PATH. The same
+# server is baked for Claude Code and Kiro via config/mcp-aws-docs.json; a unit test asserts
+# both files name the same command.
+[mcp_servers.aws_docs]
+command = "/app/.venv/bin/awslabs.aws-documentation-mcp-server"
+args = []
+# Documentation lookup is an enhancement, not a prerequisite: a broken or slow docs server must
+# degrade the job (the agent falls back to what it knows), never block it.
+required = false
+env = { AWS_DOCUMENTATION_PARTITION = "aws", FASTMCP_LOG_LEVEL = "ERROR" }

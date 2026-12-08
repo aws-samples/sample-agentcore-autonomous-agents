@@ -1,0 +1,15 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT-0
+# Git credential helper: prints the token git asked for, reading it from the environment.
+#
+# Why this exists rather than embedding the token in the remote URL: an embedded credential is
+# written into .git/config inside the workspace the agent is actively reading and editing, so it
+# can end up quoted in a harness transcript that is then archived to S3. Answering through
+# GIT_ASKPASS keeps the token in process memory only.
+#
+# Git invokes this once for the username prompt and once for the password prompt. GitHub accepts
+# any non-empty username when the password is a token.
+case "$1" in
+  *[Uu]sername*) printf '%s\n' "x-access-token" ;;
+  *) printf '%s\n' "${FORGE_GIT_TOKEN}" ;;
+esac

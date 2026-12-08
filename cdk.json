@@ -1,0 +1,30 @@
+{
+  "app": ".venv/bin/python app.py",
+  "watch": {
+    "include": ["**"],
+    "exclude": [
+      "README.md",
+      "cdk*.json",
+      "requirements*.txt",
+      ".git",
+      ".mypy_cache",
+      ".pytest_cache",
+      ".ruff_cache",
+      ".venv",
+      "cdk.out",
+      "tests",
+      "web",
+      "cli",
+      "docs"
+    ]
+  },
+  "context": {
+    "appName": "agent-forge",
+    "stage": "dev",
+    "harnesses": "claude,codex,kiro",
+    "@aws-cdk/aws-lambda:recognizeLayerVersion": true,
+    "@aws-cdk/core:checkSecretUsage": true,
+    "@aws-cdk/core:target-partitions": ["aws"],
+    "aws-cdk:enableDiffNoFail": "true"
+  }
+}

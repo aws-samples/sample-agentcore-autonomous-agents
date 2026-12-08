@@ -1,0 +1,168 @@
+# SPDX-License-Identifier: MIT-0
+# Claude Code harness image.
+#
+# ARM64 is not a preference: AgentCore Runtime runs on Graviton and an x86 image does not start
+# at all. CDK passes `platform=LINUX_ARM64`, and this pin makes a local `docker build` match.
+#
+# The harness CLI is installed as its NATIVE binary and copied in as a single file. The
+# earlier `npm install -g @anthropic-ai/claude-code` route required `nodejs` + `npm` from apt in
+# the final image, which cost roughly a gigabyte of transitive packages and pushed this image to
+# 1.87 GB against AgentCore's hard 2 GB limit — one CLI update away from being undeployable.
+# Claude Code ships as a self-contained ELF binary that runs with no Node present at all
+# (verified), so npm was only ever a delivery mechanism.
+#
+# Node is still present, but from the official tarball rather than apt: a *job* may well need to
+# run `npm test` on the repository it was given, and harness choice must not change what a job
+# can build. All three harness images therefore carry the same toolchain.
+#
+# Pin CLAUDE_CODE_VERSION in production. The default tracks the stable channel so a first build
+# works, but an unpinned agent CLI means a vendor release can change job behaviour with no
+# change in this repository.
+
+FROM --platform=linux/arm64 public.ecr.aws/docker/library/python:3.12.12-slim AS harness
+# A release version (e.g. 2.1.311) or a channel name (`stable`, `latest`).
+ARG CLAUDE_CODE_VERSION=stable
+# The binary is fetched directly from Anthropic's release channel, the same files the vendor's
+# install.sh downloads, rather than piping that script into a shell: no remote script runs in
+# the build. Each release publishes a manifest.json with a SHA-256 per platform, and the build
+# ALWAYS checks the binary against it.
+ARG CLAUDE_CODE_DOWNLOAD_BASE=https://downloads.claude.ai/claude-code-releases
+# Supply-chain pin (threat-model M026/T017). The manifest check trusts the download channel;
+# this optional pin does not. When set, the binary must also hash to this value or the build
+# fails. Empty (the default) skips it. Copy it from the manifest of the CLAUDE_CODE_VERSION you
+# pin (`<base>/<version>/manifest.json`, platform `linux-arm64`).
+ARG CLAUDE_CODE_SHA256=""
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends curl ca-certificates \
+ && rm -rf /var/lib/apt/lists/* \
+ && version="${CLAUDE_CODE_VERSION}" \
+ && case "${version}" in stable|latest) \
+      version="$(curl -fsSL "${CLAUDE_CODE_DOWNLOAD_BASE}/${version}")" ;; esac \
+ # Reject anything that is not a version (an HTML error page, say) before building URLs with it.
+ && echo "${version}" | grep -Eqx '[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?' \
+ && curl -fsSLo /tmp/manifest.json "${CLAUDE_CODE_DOWNLOAD_BASE}/${version}/manifest.json" \
+ && checksum="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["platforms"]["linux-arm64"]["checksum"])' /tmp/manifest.json)" \
+ && mkdir -p /out \
+ && curl -fsSLo /out/claude "${CLAUDE_CODE_DOWNLOAD_BASE}/${version}/linux-arm64/claude" \
+ && echo "${checksum}  /out/claude" | sha256sum -c - \
+ && if [ -n "${CLAUDE_CODE_SHA256}" ]; then \
+      echo "${CLAUDE_CODE_SHA256}  /out/claude" | sha256sum -c -; \
+    else echo "WARNING: CLAUDE_CODE_SHA256 unset; claude binary checked against the vendor manifest only" >&2; fi \
+ && chmod 0755 /out/claude \
+ && rm -f /tmp/manifest.json \
+ && /out/claude --version
+
+FROM --platform=linux/arm64 public.ecr.aws/docker/library/python:3.12.12-slim AS node
+ARG NODE_VERSION=22.22.2
+ARG NODE_ALT_VERSION=24.13.0
+ARG CDK_CLI_VERSION=2
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends curl ca-certificates xz-utils \
+ && rm -rf /var/lib/apt/lists/* \
+ && curl -fsSLo /tmp/node.tar.xz \
+      "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-arm64.tar.xz" \
+ && mkdir -p /opt/node \
+ && tar -xJf /tmp/node.tar.xz -C /opt/node --strip-components=1 \
+ && rm -f /tmp/node.tar.xz /opt/node/CHANGELOG.md /opt/node/README.md /opt/node/LICENSE \
+ && rm -rf /opt/node/include /opt/node/share/doc /opt/node/share/man \
+ # Second node line (CONTRACT §4.1 toolchain): some target repos pin node 24. Parked under
+ # /opt/node24, NOT on PATH — node 22 LTS stays the default; a job that needs 24 calls
+ # /opt/node24/bin/node explicitly (the generated AGENTS.md says so).
+ && curl -fsSLo /tmp/node24.tar.xz \
+      "https://nodejs.org/dist/v${NODE_ALT_VERSION}/node-v${NODE_ALT_VERSION}-linux-arm64.tar.xz" \
+ && mkdir -p /opt/node24 \
+ && tar -xJf /tmp/node24.tar.xz -C /opt/node24 --strip-components=1 \
+ && rm -f /tmp/node24.tar.xz /opt/node24/CHANGELOG.md /opt/node24/README.md /opt/node24/LICENSE \
+ && rm -rf /opt/node24/include /opt/node24/share/doc /opt/node24/share/man \
+ # The CDK CLI, so `cdk synth -c "aws:cdk:bundling-stacks=[]"` works in-job (ADR-0010 layer 1).
+ && PATH="/opt/node/bin:$PATH" npm install -g --no-fund --no-audit "aws-cdk@${CDK_CLI_VERSION}" \
+ && PATH="/opt/node/bin:$PATH" npm cache clean --force
+
+# uv plus the extra CPython interpreters target repos declare (CONTRACT §4.1: the runner puts
+# the declared interpreter first on PATH when the image carries it). Field finding 2026-10-28:
+# target repos run 3.14 Lambdas while every test executed on the image's 3.12 — silently.
+FROM --platform=linux/arm64 public.ecr.aws/docker/library/python:3.12.12-slim AS pythons
+RUN pip install --no-cache-dir "uv>=0.9,<0.10"
+ENV UV_PYTHON_INSTALL_DIR=/opt/uv/python
+RUN uv python install 3.13 3.14 \
+ && mkdir -p /opt/uv/bin \
+ && ln -s "$(uv python find 3.13)" /opt/uv/bin/python3.13 \
+ && ln -s "$(uv python find 3.14)" /opt/uv/bin/python3.14
+
+FROM --platform=linux/arm64 public.ecr.aws/docker/library/python:3.12.12-slim AS deps
+WORKDIR /app
+RUN python -m venv /app/.venv
+ENV PATH="/app/.venv/bin:$PATH"
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
+# Docs-only AWS-documentation MCP server (ADR-0007), pinned exactly: baked into the venv so job
+# startup needs no network fetch (no uvx-at-runtime). Stdio transport, no AWS credentials —
+# API-access MCP is deliberately deferred to the sandbox-account work (ADR-0005 boundary 3).
+RUN pip install --no-cache-dir awslabs.aws-documentation-mcp-server==1.2.3
+
+FROM --platform=linux/arm64 public.ecr.aws/docker/library/python:3.12.12-slim AS final
+
+ENV PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PIP_NO_CACHE_DIR=1 \
+    DEBIAN_FRONTEND=noninteractive
+
+# git: the job's workspace. curl/ca-certificates: outbound HTTPS from the harness and the forge
+# API calls. zstd+tar: the dependency cache round-trip. ripgrep: Claude Code's file search.
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends \
+      git curl ca-certificates zstd tar ripgrep \
+ && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+ENV PATH="/app/.venv/bin:/opt/node/bin:$PATH"
+COPY --from=node /opt/node /opt/node
+COPY --from=node /opt/node24 /opt/node24
+COPY --from=pythons /usr/local/bin/uv /usr/local/bin/uv
+COPY --from=pythons /opt/uv /opt/uv
+# The extra interpreters resolve by name; the runner's per-job PATH shim makes the declared one
+# the default `python3` (container/forge/runner.py::_select_interpreter).
+RUN ln -s /opt/uv/bin/python3.13 /usr/local/bin/python3.13 \
+ && ln -s /opt/uv/bin/python3.14 /usr/local/bin/python3.14
+COPY --from=harness /out/claude /usr/local/bin/claude
+COPY --from=deps /app/.venv /app/.venv
+COPY forge ./forge
+COPY harness ./harness
+COPY server.py ./server.py
+COPY forge-askpass /usr/local/bin/forge-askpass
+# Sandbox-account credential helper (ADR-0009): agents run `eval "$(forge-sandbox-creds)"` to
+# assume the sandbox role. Inert (exit 1 with a clear message) when no sandbox is configured.
+COPY forge-sandbox-creds /usr/local/bin/forge-sandbox-creds
+RUN chmod 0755 /usr/local/bin/forge-askpass /usr/local/bin/forge-sandbox-creds
+
+# The docs-only MCP config the adapter passes with `--mcp-config` (harness/claude.py). Baked
+# under /etc/forge — outside the workspace and the checkpointed state dir — so a job can neither
+# commit it nor edit it into loading a different server.
+COPY config/mcp-aws-docs.json /etc/forge/mcp-aws-docs.json
+
+# Claude Code reads CLAUDE.md/AGENTS.md from the workspace and keeps session state under
+# CLAUDE_CONFIG_DIR; relocating it to /state is what makes S3 checkpointing one directory sync.
+# DISABLE_UPDATES stops the CLI mutating itself inside an immutable image.
+ENV CLAUDE_CODE_USE_BEDROCK=1 \
+    CLAUDE_CONFIG_DIR=/state/claude \
+    CLAUDE_CODE_PROJECT_DIR_NAME=work \
+    DISABLE_UPDATES=1 \
+    FORGE_HARNESS=claude \
+    UV_PYTHON_INSTALL_DIR=/opt/uv/python \
+    FORGE_TOOLCHAIN="python 3.12 (default), 3.13 and 3.14 (auto-selected from .python-version/requires-python); node 22 (default) and 24 (/opt/node24/bin/node); aws-cdk CLI; uv; git; ripgrep"
+
+# Non-root: the harness executes model-authored code, so it should not be doing so as uid 0.
+RUN useradd --create-home --uid 1001 forge \
+ && mkdir -p /workspace /state \
+ && chown -R forge:forge /workspace /state /app
+USER forge
+
+EXPOSE 8080
+# 0.0.0.0 because AgentCore routes to the container over its internal network and terminates
+# TLS upstream. This port must never be published to the internet directly.
+# CKV_DOCKER_2: a container-level liveness probe. AgentCore Runtime polls /ping itself, so this
+# duplicates the platform check, but it makes the image self-describing wherever else it runs.
+HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 \
+  CMD ["python3", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8080/ping', timeout=4).status == 200 else 1)"]
+
+CMD ["uvicorn", "server:app", "--host", "0.0.0.0", "--port", "8080", "--timeout-keep-alive", "75"]

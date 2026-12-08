@@ -1,0 +1,745 @@
+/* SPDX-License-Identifier: MIT-0 */
+/*
+ * Hand-rolled stylesheet — no framework, because the whole dashboard is three views.
+ *
+ * Two rules shape everything here:
+ *
+ * 1. Light and dark are the same stylesheet. Colours are declared once as custom properties and
+ *    re-declared inside a single `prefers-color-scheme: dark` block; no component knows which
+ *    theme it is in.
+ * 2. Status is never signalled by hue alone (WCAG 1.4.1). Every status carries a glyph and a
+ *    text label from `types.ts`, and the tone classes below also vary the *border* — solid,
+ *    dashed, dotted — so a colour-blind or greyscale reader still sees three different things.
+ */
+
+:root {
+  color-scheme: light dark;
+
+  --bg: #f6f7f9;
+  --surface: #ffffff;
+  --surface-2: #eef0f4;
+  --text: #16181d;
+  --text-muted: #5c6370;
+  --border: #d3d7de;
+  --border-strong: #a9b0bb;
+  --accent: #1f4ed8;
+  --accent-text: #ffffff;
+  --focus: #1f4ed8;
+
+  /* Status tones. Chosen for ~4.5:1 text contrast on `--surface` in both themes. */
+  --tone-pending: #5c6370;
+  --tone-dispatching: #7a4bbd;
+  --tone-running: #1f4ed8;
+  --tone-succeeded: #11704a;
+  --tone-failed: #b42318;
+  --tone-timedout: #8a5a00;
+  --tone-cancelled: #4b5563;
+  --tone-unknown: #5c6370;
+  --tone-neutral: var(--border-strong);
+  --tone-muted: var(--border);
+
+  --radius: 8px;
+  --gap: 12px;
+  --mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
+  --sans: system-ui, -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #11131a;
+    --surface: #191c24;
+    --surface-2: #21252f;
+    --text: #e8eaef;
+    --text-muted: #9aa2b1;
+    --border: #2c313d;
+    --border-strong: #454c5c;
+    --accent: #7aa2ff;
+    --accent-text: #0d1017;
+    --focus: #7aa2ff;
+
+    --tone-pending: #9aa2b1;
+    --tone-dispatching: #c3a0f5;
+    --tone-running: #7aa2ff;
+    --tone-succeeded: #4ec08c;
+    --tone-failed: #ff8a7a;
+    --tone-timedout: #e0b057;
+    --tone-cancelled: #a4adbd;
+    --tone-unknown: #9aa2b1;
+  }
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--text);
+  font-family: var(--sans);
+  font-size: 14px;
+  line-height: 1.5;
+}
+
+h1 {
+  font-size: 1.15rem;
+  margin: 0;
+}
+
+h2 {
+  font-size: 0.95rem;
+  margin: 0 0 8px;
+}
+
+h3 {
+  font-size: 0.85rem;
+  margin: 16px 0 4px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--text-muted);
+}
+
+a {
+  color: var(--accent);
+}
+
+code,
+pre {
+  font-family: var(--mono);
+  font-size: 0.85em;
+}
+
+:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+
+.muted {
+  color: var(--text-muted);
+}
+
+/* --- shell -------------------------------------------------------------------------------- */
+
+.app-header {
+  display: flex;
+  align-items: center;
+  gap: var(--gap);
+  padding: 10px 20px;
+  background: var(--surface);
+  border-bottom: 1px solid var(--border);
+  position: sticky;
+  top: 0;
+  z-index: 10;
+  flex-wrap: wrap;
+}
+
+.brand {
+  font-weight: 700;
+  font-size: 1rem;
+  text-decoration: none;
+  color: var(--text);
+}
+
+.brand-dim {
+  color: var(--text-muted);
+  font-weight: 400;
+}
+
+.stage-badge {
+  font-family: var(--mono);
+  font-size: 0.72rem;
+  text-transform: uppercase;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong);
+  color: var(--text-muted);
+}
+
+.app-header nav {
+  display: flex;
+  gap: 4px;
+}
+
+.nav-link {
+  padding: 5px 12px;
+  border-radius: var(--radius);
+  text-decoration: none;
+  color: var(--text-muted);
+}
+
+.nav-link:hover {
+  background: var(--surface-2);
+}
+
+.nav-link.current {
+  background: var(--accent);
+  color: var(--accent-text);
+  font-weight: 600;
+}
+
+.header-end {
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  gap: var(--gap);
+}
+
+/* "local proxy", not a user identity: there is no account to show (see App.tsx). */
+.local-badge {
+  font-size: 0.75rem;
+  color: var(--text-muted);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  padding: 1px 10px;
+  white-space: nowrap;
+}
+
+main {
+  padding: 20px;
+  max-width: 1600px;
+  margin: 0 auto;
+}
+
+.toolbar {
+  display: flex;
+  align-items: center;
+  gap: var(--gap);
+  margin-bottom: var(--gap);
+  flex-wrap: wrap;
+}
+
+.toolbar h1 {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+}
+
+button {
+  font: inherit;
+  cursor: pointer;
+  border-radius: var(--radius);
+  padding: 5px 12px;
+  border: 1px solid var(--border-strong);
+  background: var(--surface);
+  color: var(--text);
+}
+
+button:hover:not(:disabled) {
+  background: var(--surface-2);
+}
+
+button:disabled {
+  opacity: 0.6;
+  cursor: progress;
+}
+
+button.danger {
+  border-color: var(--tone-failed);
+  color: var(--tone-failed);
+}
+
+.cancel {
+  display: flex;
+  gap: 6px;
+}
+
+.loading {
+  color: var(--text-muted);
+  padding: 32px 0;
+}
+
+.banner {
+  padding: 8px 12px;
+  border-radius: var(--radius);
+  border: 1px solid var(--border);
+  background: var(--surface);
+  margin: 0 0 var(--gap);
+}
+
+.banner.error {
+  border-color: var(--tone-failed);
+  border-left-width: 4px;
+}
+
+/* The two pre-mount screens: no launch token, and "the proxy is not answering". */
+.fatal {
+  max-width: 640px;
+  margin: 10vh auto;
+  padding: 24px;
+}
+
+.fatal h1 {
+  font-size: 1.4rem;
+}
+
+.fatal .lede {
+  font-size: 1rem;
+  font-weight: 600;
+}
+
+.fatal pre {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 12px;
+  white-space: pre-wrap;
+}
+
+.panel {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 16px;
+  margin-bottom: var(--gap);
+}
+
+/* --- tones: colour plus a distinct border style, never colour alone --------------------- */
+
+.tone-pending {
+  --tone: var(--tone-pending);
+  --tone-border-style: dashed;
+}
+.tone-dispatching {
+  --tone: var(--tone-dispatching);
+  --tone-border-style: dotted;
+}
+.tone-running {
+  --tone: var(--tone-running);
+  --tone-border-style: solid;
+}
+.tone-succeeded {
+  --tone: var(--tone-succeeded);
+  --tone-border-style: solid;
+}
+.tone-failed {
+  --tone: var(--tone-failed);
+  --tone-border-style: double;
+}
+.tone-timedout {
+  --tone: var(--tone-timedout);
+  --tone-border-style: dashed;
+}
+.tone-cancelled {
+  --tone: var(--tone-cancelled);
+  --tone-border-style: dotted;
+}
+.tone-unknown,
+.tone-neutral {
+  --tone: var(--tone-unknown);
+  --tone-border-style: solid;
+}
+.tone-muted {
+  --tone: var(--tone-muted);
+  --tone-border-style: solid;
+}
+
+.glyph {
+  font-size: 0.9em;
+  margin-right: 4px;
+}
+
+.badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 10px;
+  border-radius: 999px;
+  border: 2px var(--tone-border-style, solid) var(--tone, var(--border-strong));
+  color: var(--tone, var(--text));
+  font-size: 0.78rem;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.pill {
+  border: 1px solid var(--border-strong);
+  border-radius: 999px;
+  padding: 0 6px;
+  font-size: 0.7rem;
+}
+
+.pill-error {
+  border-color: var(--tone-failed);
+  color: var(--tone-failed);
+}
+
+/* --- board -------------------------------------------------------------------------------- */
+
+.columns {
+  display: flex;
+  gap: var(--gap);
+  align-items: flex-start;
+  overflow-x: auto;
+  padding-bottom: 8px;
+}
+
+.column {
+  flex: 1 0 236px;
+  min-width: 236px;
+  background: var(--surface-2);
+  border-radius: var(--radius);
+  padding: 8px;
+}
+
+.column-head {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  margin: 0 0 8px;
+  padding-bottom: 6px;
+  font-size: 0.82rem;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+  color: var(--tone, var(--text-muted));
+  border-bottom: 2px var(--tone-border-style, solid) var(--tone, var(--border));
+}
+
+.column-head .count {
+  margin-left: auto;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-muted);
+}
+
+.column .empty {
+  text-align: center;
+  margin: 8px 0;
+}
+
+.card {
+  display: block;
+  text-decoration: none;
+  color: inherit;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-left: 4px var(--tone-border-style, solid) var(--tone, var(--border-strong));
+  border-radius: var(--radius);
+  padding: 10px;
+  margin-bottom: 8px;
+}
+
+.card:hover {
+  border-color: var(--border-strong);
+  box-shadow: 0 1px 4px rgb(0 0 0 / 12%);
+}
+
+.card-top,
+.card-bottom {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 0.75rem;
+}
+
+.card-bottom {
+  margin-top: 8px;
+}
+
+.job-id {
+  margin-left: auto;
+  color: var(--text-muted);
+}
+
+.harness {
+  font-family: var(--mono);
+  font-size: 0.7rem;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: var(--surface-2);
+  border: 1px solid var(--border-strong);
+}
+
+/* Harness identity is a 3-value set; a left bar keeps it distinguishable without hue. */
+.harness-claude {
+  border-left-width: 4px;
+}
+.harness-codex {
+  border-left-width: 4px;
+  border-left-style: dashed;
+}
+.harness-kiro {
+  border-left-width: 4px;
+  border-left-style: dotted;
+}
+
+.repo {
+  margin: 6px 0 2px;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.prompt {
+  margin: 0;
+  font-size: 0.78rem;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.progress {
+  margin-top: 8px;
+}
+
+.progress-track {
+  height: 6px;
+  border-radius: 3px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  overflow: hidden;
+}
+
+.progress-fill {
+  height: 100%;
+  background: var(--tone, var(--accent));
+  /* A stripe overlay so progress is legible even if the tone and track are similar greys. */
+  background-image: repeating-linear-gradient(
+    45deg,
+    rgb(255 255 255 / 25%) 0 3px,
+    transparent 3px 6px
+  );
+}
+
+.progress-label {
+  font-size: 0.72rem;
+  display: block;
+  margin-top: 2px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* --- job detail --------------------------------------------------------------------------- */
+
+.detail-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+  gap: var(--gap);
+}
+
+.detail dl {
+  display: grid;
+  grid-template-columns: minmax(96px, auto) 1fr;
+  gap: 2px 12px;
+  margin: 0;
+}
+
+.detail dt {
+  color: var(--text-muted);
+  font-size: 0.8rem;
+}
+
+.detail dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.prompt-full {
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 10px;
+  max-height: 220px;
+  overflow: auto;
+  white-space: pre-wrap;
+  margin: 0;
+}
+
+.artifacts {
+  margin: 0;
+  padding-left: 18px;
+}
+
+.timeline {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  max-height: 440px;
+  overflow-y: auto;
+  font-family: var(--mono);
+  font-size: 0.78rem;
+}
+
+.event {
+  display: grid;
+  grid-template-columns: 76px 150px 1fr;
+  gap: 8px;
+  padding: 3px 6px;
+  border-left: 3px var(--tone-border-style, solid) var(--tone, transparent);
+}
+
+.event:nth-child(even) {
+  background: var(--surface-2);
+}
+
+.event-type {
+  color: var(--tone, var(--text-muted));
+  font-weight: 600;
+}
+
+.event-message {
+  overflow-wrap: anywhere;
+}
+
+/* --- insights ----------------------------------------------------------------------------- */
+
+.stat-row {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: var(--gap);
+  margin-bottom: var(--gap);
+}
+
+.stat {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 12px 16px;
+  display: flex;
+  flex-direction: column;
+}
+
+.stat-label {
+  font-size: 0.78rem;
+  color: var(--text-muted);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.stat-value {
+  font-size: 1.8rem;
+  line-height: 1.2;
+  font-variant-numeric: tabular-nums;
+}
+
+.stat-note {
+  font-size: 0.75rem;
+}
+
+.two-up {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(340px, 1fr));
+  gap: var(--gap);
+}
+
+.chart {
+  margin: 0;
+}
+
+.chart svg {
+  width: 100%;
+  height: auto;
+  overflow: visible;
+}
+
+.axis {
+  stroke: var(--border-strong);
+}
+
+.axis-label {
+  fill: var(--text-muted);
+  font-size: 11px;
+  font-family: var(--sans);
+}
+
+.bar-value {
+  fill: var(--text);
+  font-size: 11px;
+  font-family: var(--mono);
+}
+
+.bar-ok {
+  fill: var(--tone-succeeded);
+}
+
+.bar {
+  fill: var(--accent);
+}
+
+.hatch-bg {
+  fill: var(--surface-2);
+}
+
+.hatch-line {
+  stroke: var(--tone-timedout);
+}
+
+.legend {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 0.78rem;
+  color: var(--text-muted);
+  margin-top: 6px;
+}
+
+.swatch {
+  width: 14px;
+  height: 14px;
+  border-radius: 3px;
+  border: 1px solid var(--border-strong);
+  display: inline-block;
+}
+
+.swatch-ok {
+  background: var(--tone-succeeded);
+}
+
+.swatch-other {
+  background: repeating-linear-gradient(
+    45deg,
+    var(--tone-timedout) 0 3px,
+    var(--surface-2) 3px 6px
+  );
+}
+
+.outcomes {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.outcomes li {
+  display: grid;
+  grid-template-columns: 130px 1fr 92px;
+  align-items: center;
+  gap: 10px;
+  padding: 3px 0;
+}
+
+.outcome-label {
+  color: var(--tone, var(--text));
+  font-size: 0.82rem;
+  font-weight: 600;
+}
+
+.outcome-track {
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  height: 12px;
+  overflow: hidden;
+}
+
+.outcome-fill {
+  display: block;
+  height: 100%;
+  background: var(--tone, var(--accent));
+}
+
+.outcome-value {
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+  font-size: 0.82rem;
+}
+
+/* --- motion and print --------------------------------------------------------------------- */
+
+@media (prefers-reduced-motion: reduce) {
+  * {
+    animation: none !important;
+    transition: none !important;
+  }
+}

@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <!-- Tells the browser both themes are supported before any CSS loads, so form controls and
+         scrollbars match the `prefers-color-scheme` rules in styles.css. -->
+    <meta name="color-scheme" content="light dark" />
+    <!-- `no-referrer`, not `strict-origin-when-cross-origin`: this page is opened as
+         `/?t=<launch token>` and a same-origin referrer would carry the full URL, token and all
+         (see src/localToken.ts). Nothing here needs a referrer — every request is same-origin to
+         the local proxy — so the safe value costs nothing. -->
+    <meta name="referrer" content="no-referrer" />
+    <meta name="description" content="agent-forge — autonomous development job dashboard" />
+    <title>agent-forge</title>
+  </head>
+  <body>
+    <!-- No inline script or style anywhere in this document: `forge dashboard` serves the bundle
+         under `script-src 'self'; style-src 'self'` with no nonce. -->
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

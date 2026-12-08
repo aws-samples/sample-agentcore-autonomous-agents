@@ -1,0 +1,20 @@
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+cdk.out/
+*.egg-info/
+.DS_Store
+node_modules/
+web/dist/
+.env
+*.log
+
+# Local security-scan output (reports, logs, detection patterns). Never published.
+.protoshield/
+
+# Generated: the dashboard bundle is copied here by scripts/build-dashboard.sh so the CLI can
+# ship it as package data. Committing it would let a stale bundle ship silently.
+cli/forge_cli/web/

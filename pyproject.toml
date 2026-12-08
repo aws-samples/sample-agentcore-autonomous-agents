@@ -1,0 +1,86 @@
+# SPDX-License-Identifier: MIT-0
+[project]
+name = "sample-agentcore-autonomous-agents"
+version = "0.1.0"
+description = "Sample code: autonomous development jobs on Amazon Bedrock AgentCore Runtime, harness-agnostic"
+requires-python = ">=3.12"
+license = { text = "MIT-0" }
+dependencies = [
+    # MANDATORY floor, not hygiene: the stable `aws_cdk.aws_bedrockagentcore` L2 (Runtime,
+    # AgentRuntimeArtifact, LifecycleConfiguration) is what this project provisions its
+    # executors with. Releases before 2.274.0 either lack the module entirely or lack
+    # `PlatformVersion.V2`; some pip mirrors still cap at 2.255.0, so if install resolves
+    # lower, add `--index-url https://pypi.org/simple`.
+    "aws-cdk-lib>=2.274.0",
+    "constructs>=10.0.0,<11.0.0",
+    # The `tracer` extra pulls aws-xray-sdk. Powertools' `Tracer` imports it even when tracing
+    # is disabled, so without the extra the API handler cannot be imported at all — tests and
+    # CI fail at collection rather than at runtime.
+    "aws-lambda-powertools[tracer]>=3.7.0",
+    "pydantic>=2.11.0",
+    "boto3>=1.40.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.3.0",
+    "pytest-cov>=6.0.0",
+    "moto[dynamodb,s3,secretsmanager,ssm,kms]>=5.1.0",
+    "ruff>=0.9.0",
+    "mypy>=1.14.0",
+    "responses>=0.25.0",
+    # The container's own runtime deps, so its server and job lifecycle are testable here
+    # rather than only inside a built image. Kept in sync with container/requirements.txt.
+    "fastapi>=0.115.0",
+    "httpx>=0.28.0",
+    # Mirrors container/requirements.txt: forge/github_app.py signs GitHub App JWTs (RS256),
+    # and the unit tests mint throwaway RSA keys via the [crypto] extra's cryptography.
+    "PyJWT[crypto]>=2.10.0",
+    # Floor, not a feature need: GHSA-r6ph-v2qm-q3c2 (subgroup attack on SECT curves)
+    # is fixed in 46.0.5; without this floor the resolver may settle on a vulnerable release.
+    "cryptography>=46.0.5",
+]
+
+[build-system]
+requires = ["setuptools>=75.0"]
+build-backend = "setuptools.build_meta"
+
+# Flat-layout IaC project: `infra/`, `lambdas/`, `container/`, and `tests/` are source roots,
+# not packages to install. Declaring no packages makes `pip install -e ".[dev]"` a
+# dependency-only editable install instead of failing setuptools' flat-layout auto-discovery.
+# Test imports resolve via `[tool.pytest.ini_options] pythonpath`; `cdk` runs `app.py` by path.
+[tool.setuptools]
+packages = []
+py-modules = []
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "W"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = [".", "lambdas", "container"]
+
+[tool.mypy]
+python_version = "3.12"
+warn_return_any = true
+warn_unused_configs = true
+explicit_package_bases = true
+# Source roots, so `from harness import ...` and `from forge.store import ...` resolve to the
+# real modules. Without this they fall through to `ignore_missing_imports` and silently become
+# `Any`, which hides genuine type errors in the container code.
+mypy_path = ["container", "lambdas", "."]
+# aws-cdk-lib, boto3/botocore ship no py.typed marker; first-party modules are still checked.
+ignore_missing_imports = true
+
+[tool.bandit]
+# Dispositions for the full-repo scan are documented in docs/SCAN_FINDINGS.md.
+# Tests are excluded wholesale: their "hardcoded passwords" (B105/B106) are the fake
+# sentinels the secret-handling tests exist to exercise, allowlisted in .gitleaks.toml.
+exclude_dirs = ["tests", "cli/tests", ".venv", "cli/.venv", "cdk.out", "web"]
+# B404/B603/B607: subprocess with fixed argv and shell=False is this platform's core
+# mechanism (git, harness CLIs); every call site passes a static command name and no shell.
+skips = ["B404", "B603", "B607"]

@@ -1,0 +1,6 @@
+fastapi==0.120.4
+uvicorn[standard]==0.38.0
+pydantic==2.12.3
+boto3==1.40.59
+# No PyJWT/cryptography: GitHub App JWT signing moved to the broker Lambda (ADR-0011), so the
+# harness images hold nothing that can sign as the App.

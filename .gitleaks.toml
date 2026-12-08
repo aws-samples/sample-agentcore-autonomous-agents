@@ -1,0 +1,29 @@
+# SPDX-License-Identifier: MIT-0
+# gitleaks config — allowlist for KNOWN fake credentials in tests.
+#
+# Every entry below is a hardcoded sentinel that exists so a test can prove a real secret
+# would be handled correctly (never printed, never committed, survives a round-trip). None is
+# a live credential. Scanner: `gitleaks detect --source . --log-opts="--all"`.
+#
+# This file covers code at HEAD. Findings that survive only in git history (the code was
+# removed or rewritten, but the commit is published) are listed by fingerprint in
+# `.gitleaksignore` instead, so a path allowlist never has to be kept for a deleted file.
+
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Test fixtures: fake tokens, fake webhook secrets, in-test generated keys"
+paths = [
+    '''tests/unit/test_api_handler\.py''',
+    '''tests/unit/test_webhook_handler\.py''',
+    '''tests/unit/test_workspace\.py''',
+    '''cli/tests/test_configure\.py''',
+    '''cli/tests/test_cli\.py''',
+    '''cli/tests/test_dashboard\.py''',
+]
+regexes = [
+    # Throttle constants, not credentials (infra/stacks/api_stack.py).
+    '''API_RATE_LIMIT''',
+    '''API_BURST_LIMIT''',
+]

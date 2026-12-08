@@ -1,0 +1,144 @@
+# SPDX-License-Identifier: MIT-0
+# OpenAI Codex CLI harness image.
+#
+# ARM64 only — AgentCore Runtime is Graviton and an x86 image will not start.
+#
+# The CLI comes from the published **static musl** release binary rather than `npm install -g
+# @openai/codex`, which required `nodejs` + `npm` from apt in the final image and cost roughly a
+# gigabyte of transitive packages. Codex is a Rust binary that runs with no Node present at all
+# (verified), so npm was only a delivery mechanism. Being statically linked against musl, it
+# runs on this glibc base with no further dependencies.
+#
+# Node is still present, but from the official tarball rather than apt: a *job* may need to run
+# `npm test` on the repository it was given, and harness choice must not change what a job can
+# build. All three harness images therefore carry the same toolchain.
+#
+# Pin CODEX_ARCHIVE_URL to a release tag in production rather than tracking `latest`, or a
+# vendor release can change job behaviour with no change in this repository.
+
+FROM --platform=linux/arm64 public.ecr.aws/docker/library/python:3.12.12-slim AS harness
+ARG CODEX_ARCHIVE_URL=https://github.com/openai/codex/releases/latest/download/codex-aarch64-unknown-linux-musl.tar.gz
+# Supply-chain pin (threat-model M026/T017): when set, the downloaded archive must hash to this
+# value or the build fails. Empty (the default) skips the check so an unpinned first build still
+# works; set it alongside a tagged CODEX_ARCHIVE_URL for reproducible images. Get the value from
+# the GitHub release's published checksums, not by hashing a download you did not verify.
+ARG CODEX_ARCHIVE_SHA256=""
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends curl ca-certificates tar \
+ && rm -rf /var/lib/apt/lists/* \
+ && curl -fsSLo /tmp/codex.tar.gz "${CODEX_ARCHIVE_URL}" \
+ && if [ -n "${CODEX_ARCHIVE_SHA256}" ]; then \
+      echo "${CODEX_ARCHIVE_SHA256}  /tmp/codex.tar.gz" | sha256sum -c -; \
+    else echo "WARNING: CODEX_ARCHIVE_SHA256 unset; codex archive not checksum-verified" >&2; fi \
+ && mkdir -p /tmp/codex /out \
+ && tar -xzf /tmp/codex.tar.gz -C /tmp/codex \
+ # The archive currently holds a single binary named after the target triple; resolve it by
+ # searching rather than hardcoding, so a rename in a future release does not break the build.
+ && install -m 0755 "$(find /tmp/codex -type f -perm -u+x | head -n1)" /out/codex \
+ && rm -rf /tmp/codex.tar.gz /tmp/codex \
+ && /out/codex --version
+
+FROM --platform=linux/arm64 public.ecr.aws/docker/library/python:3.12.12-slim AS node
+ARG NODE_VERSION=22.22.2
+ARG NODE_ALT_VERSION=24.13.0
+ARG CDK_CLI_VERSION=2
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends curl ca-certificates xz-utils \
+ && rm -rf /var/lib/apt/lists/* \
+ && curl -fsSLo /tmp/node.tar.xz \
+      "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-arm64.tar.xz" \
+ && mkdir -p /opt/node \
+ && tar -xJf /tmp/node.tar.xz -C /opt/node --strip-components=1 \
+ && rm -f /tmp/node.tar.xz /opt/node/CHANGELOG.md /opt/node/README.md /opt/node/LICENSE \
+ && rm -rf /opt/node/include /opt/node/share/doc /opt/node/share/man \
+ # Second node line (CONTRACT §4.1 toolchain): some target repos pin node 24. Parked under
+ # /opt/node24, NOT on PATH — node 22 LTS stays the default; a job that needs 24 calls
+ # /opt/node24/bin/node explicitly (the generated AGENTS.md says so).
+ && curl -fsSLo /tmp/node24.tar.xz \
+      "https://nodejs.org/dist/v${NODE_ALT_VERSION}/node-v${NODE_ALT_VERSION}-linux-arm64.tar.xz" \
+ && mkdir -p /opt/node24 \
+ && tar -xJf /tmp/node24.tar.xz -C /opt/node24 --strip-components=1 \
+ && rm -f /tmp/node24.tar.xz /opt/node24/CHANGELOG.md /opt/node24/README.md /opt/node24/LICENSE \
+ && rm -rf /opt/node24/include /opt/node24/share/doc /opt/node24/share/man \
+ # The CDK CLI, so `cdk synth -c "aws:cdk:bundling-stacks=[]"` works in-job (ADR-0010 layer 1).
+ && PATH="/opt/node/bin:$PATH" npm install -g --no-fund --no-audit "aws-cdk@${CDK_CLI_VERSION}" \
+ && PATH="/opt/node/bin:$PATH" npm cache clean --force
+
+# uv plus the extra CPython interpreters target repos declare (CONTRACT §4.1: the runner puts
+# the declared interpreter first on PATH when the image carries it). Field finding 2026-10-28:
+# target repos run 3.14 Lambdas while every test executed on the image's 3.12 — silently.
+FROM --platform=linux/arm64 public.ecr.aws/docker/library/python:3.12.12-slim AS pythons
+RUN pip install --no-cache-dir "uv>=0.9,<0.10"
+ENV UV_PYTHON_INSTALL_DIR=/opt/uv/python
+RUN uv python install 3.13 3.14 \
+ && mkdir -p /opt/uv/bin \
+ && ln -s "$(uv python find 3.13)" /opt/uv/bin/python3.13 \
+ && ln -s "$(uv python find 3.14)" /opt/uv/bin/python3.14
+
+FROM --platform=linux/arm64 public.ecr.aws/docker/library/python:3.12.12-slim AS deps
+WORKDIR /app
+RUN python -m venv /app/.venv
+ENV PATH="/app/.venv/bin:$PATH"
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
+# Docs-only AWS-documentation MCP server (ADR-0007), pinned exactly: baked into the venv so job
+# startup needs no network fetch (no uvx-at-runtime). Stdio transport, no AWS credentials —
+# API-access MCP is deliberately deferred to the sandbox-account work (ADR-0005 boundary 3).
+# Codex launches it from the [mcp_servers.aws_docs] block in config/codex-config.toml.
+RUN pip install --no-cache-dir awslabs.aws-documentation-mcp-server==1.2.3
+
+FROM --platform=linux/arm64 public.ecr.aws/docker/library/python:3.12.12-slim AS final
+
+ENV PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PIP_NO_CACHE_DIR=1 \
+    DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends \
+      git curl ca-certificates zstd tar ripgrep \
+ && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+ENV PATH="/app/.venv/bin:/opt/node/bin:$PATH"
+COPY --from=node /opt/node /opt/node
+COPY --from=node /opt/node24 /opt/node24
+COPY --from=pythons /usr/local/bin/uv /usr/local/bin/uv
+COPY --from=pythons /opt/uv /opt/uv
+# The extra interpreters resolve by name; the runner's per-job PATH shim makes the declared one
+# the default `python3` (container/forge/runner.py::_select_interpreter).
+RUN ln -s /opt/uv/bin/python3.13 /usr/local/bin/python3.13 \
+ && ln -s /opt/uv/bin/python3.14 /usr/local/bin/python3.14
+COPY --from=harness /out/codex /usr/local/bin/codex
+COPY --from=deps /app/.venv /app/.venv
+COPY forge ./forge
+COPY harness ./harness
+COPY server.py ./server.py
+COPY forge-askpass /usr/local/bin/forge-askpass
+# Sandbox-account credential helper (ADR-0009): agents run `eval "$(forge-sandbox-creds)"` to
+# assume the sandbox role. Inert (exit 1 with a clear message) when no sandbox is configured.
+COPY forge-sandbox-creds /usr/local/bin/forge-sandbox-creds
+RUN chmod 0755 /usr/local/bin/forge-askpass /usr/local/bin/forge-sandbox-creds
+
+# CODEX_HOME holds config.toml, auth.json, history and session rollout files; pointing it at
+# /state keeps all resumable state in one directory for S3 checkpointing.
+ENV CODEX_HOME=/state/codex \
+    FORGE_HARNESS=codex \
+    UV_PYTHON_INSTALL_DIR=/opt/uv/python \
+    FORGE_TOOLCHAIN="python 3.12 (default), 3.13 and 3.14 (auto-selected from .python-version/requires-python); node 22 (default) and 24 (/opt/node24/bin/node); aws-cdk CLI; uv; git; ripgrep"
+
+COPY config/codex-config.toml /etc/forge/codex-config.toml
+
+RUN useradd --create-home --uid 1001 forge \
+ && mkdir -p /workspace /state/codex \
+ && cp /etc/forge/codex-config.toml /state/codex/config.toml \
+ && chown -R forge:forge /workspace /state /app
+USER forge
+
+EXPOSE 8080
+# CKV_DOCKER_2: a container-level liveness probe. AgentCore Runtime polls /ping itself, so this
+# duplicates the platform check, but it makes the image self-describing wherever else it runs.
+HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 \
+  CMD ["python3", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8080/ping', timeout=4).status == 200 else 1)"]
+
+CMD ["uvicorn", "server:app", "--host", "0.0.0.0", "--port", "8080", "--timeout-keep-alive", "75"]

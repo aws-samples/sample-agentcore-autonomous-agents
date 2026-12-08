@@ -1,0 +1,2 @@
+# The notifier is stdlib + the runtime-provided boto3 on purpose: nothing to pin, nothing to
+# drift, nothing to cold-start. See lambdas/notifier/handler.py.
