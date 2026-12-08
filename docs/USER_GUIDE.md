@@ -1,7 +1,9 @@
-# agent-forge — User Guide
+# User Guide
 
-agent-forge runs autonomous development jobs in your AWS account. You describe a task, pick a
-coding harness — **Claude Code**, **Codex**, or **Kiro** — and the platform clones the target
+This sample runs autonomous development jobs in your AWS account. Its resources and its CLI
+use the default name prefix `agent-forge` (CDK context `appName`), which is why that name
+appears in commands and paths below. You describe a task, pick a coding harness — **Claude
+Code**, **Codex**, or **Kiro** — and the platform clones the target
 repository in an isolated environment, lets the agent work, and delivers the result as a
 **pull request**. Nothing an agent does can reach your code except through a PR you review.
 

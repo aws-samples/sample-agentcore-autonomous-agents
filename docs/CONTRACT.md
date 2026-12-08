@@ -1,4 +1,4 @@
-# agent-forge — Interface Contract
+# Interface Contract
 
 Single source of truth for the interfaces between components. Every component (CDK stacks,
 container, API Lambdas, CLI, dashboard) implements against THIS document. Change this file

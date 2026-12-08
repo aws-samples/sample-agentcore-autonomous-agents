@@ -79,7 +79,7 @@ BUNDLE_MISSING_MESSAGE: Final[str] = (
     "serve.\n"
     "Build it and reinstall:\n"
     "  cd web && npm install && npm run build\n"
-    "  cd ../cli && pip install -e .        # or: pipx reinstall agent-forge-cli\n"
+    "  cd ../cli && pip install -e .        # or: pipx install --force .\n"
     "`npm run build` writes the bundle into cli/forge_cli/web/, which ships as package data "
     "inside the distribution (docs/CONTRACT.md §8.1)."
 )

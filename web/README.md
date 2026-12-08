@@ -1,4 +1,4 @@
-# agent-forge dashboard
+# Dashboard
 
 The product-owner view of the platform: what the agents are working on, what one job did, and
 whether the whole thing is paying off. Three views, as specified in

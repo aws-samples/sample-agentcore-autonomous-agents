@@ -1,4 +1,4 @@
-# agent-forge sandbox account
+# Sandbox account
 
 > **Account separation ([ADR-0010](../docs/adr/0010-account-topology-and-docker-strategy.md)):**
 > deploy this stack into a different account from the one running the platform. The platform

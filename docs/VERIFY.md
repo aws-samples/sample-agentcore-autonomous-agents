@@ -12,10 +12,9 @@ export TEST_REPO=<owner>/test-repo
 aws sso login --profile "$AWS_PROFILE"
 ```
 
-**Deploy first** (the code in `main` is ahead of what is deployed):
+**Deploy first**, from the repository root:
 
 ```bash
-cd ~/projects/agent-forge
 AWS_REGION=us-east-1 npx aws-cdk@latest deploy --all -c stage=dev \
   --profile "$AWS_PROFILE" --require-approval never
 ```
@@ -168,11 +167,11 @@ version instead.
 # In the target repo, commit .forge/briefs/hello.md containing:
 #   Add a file HELLO-{{who}}.md greeting {{who}}. Keep it to one line.
 forge run "hello brief" --harness claude --repo $TEST_REPO \
-  --brief hello --var who=juan --watch
+  --brief hello --var who=world --watch
 forge run "missing brief" --harness claude --repo $TEST_REPO --brief nope --watch
 ```
 
-**Expect:** the first produces `HELLO-juan.md`; the second fails with `error.code:
+**Expect:** the first produces `HELLO-world.md`; the second fails with `error.code:
 "BriefNotFound"` naming `.forge/briefs/nope.md`.
 
 ## 9. Event-log ergonomics
@@ -210,6 +209,6 @@ policy in any stack grants a deploy-shaped action or any `sts:AssumeRole` beyond
 ADR-0009 sandbox role.
 
 ```bash
-cd ~/projects/agent-forge && .venv/bin/python -m pytest tests/unit/test_infra_synth.py \
+.venv/bin/python -m pytest tests/unit/test_infra_synth.py \
   -k "target_products or merge_capability" -v
 ```

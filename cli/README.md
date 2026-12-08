@@ -1,6 +1,6 @@
-# agent-forge CLI
+# The `forge` CLI
 
-`forge` submits and supervises autonomous development jobs on an agent-forge deployment. It is
+`forge` submits and supervises autonomous development jobs on a deployment of this sample. It is
 the same API the dashboard uses (`docs/CONTRACT.md` §6), so anything you can see you can
 script.
 
@@ -301,7 +301,7 @@ jobs:
           aws-region: eu-west-1
 
       # Install from this repository. The CLI is not published to PyPI, so never
-      # `pipx install agent-forge-cli` by name: that name is not ours and could be squatted.
+      # `pipx install sample-agentcore-autonomous-agents-cli` by name: someone else could register it.
       - run: pipx install "git+https://github.com/aws-samples/sample-agentcore-autonomous-agents.git#subdirectory=cli"
 
       # No sign-in step: the OIDC role above is the identity, and `forge` signs every call
