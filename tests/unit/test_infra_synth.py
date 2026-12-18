@@ -757,6 +757,68 @@ def test_session_scoping_can_be_switched_off_per_stage() -> None:
             )
 
 
+#: Every attribute container/forge/store.py writes, on META and on EVENT# items. The trust-attribute
+#: Deny must name none of them, or the container's own status/event writes would fail.
+CONTAINER_WRITTEN_ATTRIBUTES = {
+    "pk", "sk", "status", "gsi1pk", "startedAt", "runtimeSessionId", "runtimeArn", "finishedAt",
+    "result", "usage", "needsAttention", "error", "progress", "model", "authorModel",
+    "workBranch", "seq", "at", "type", "message", "data", "ttl",
+}  # fmt: skip
+
+
+@pytest.mark.parametrize("harness", ["claude", "codex", "kiro"])
+def test_runtime_role_may_not_rewrite_its_jobs_trust_attributes(
+    runtime_template: Template, harness: str
+) -> None:
+    # T003/T004: LeadingKeys lets a session write its own JOB#<id> items, so without this a
+    # hostile job could set its own META `repo` and be vended another repository's token by the
+    # broker, or move itself into another repository's gsi2 partition for the lookup Lambda.
+    statement = _statement(
+        runtime_template, f"agent-forge-dev-runtime-{harness}", "DenyJobTrustAttributeWrites"
+    )
+    assert statement["Effect"] == "Deny"
+    assert set(statement["Action"]) == {
+        "dynamodb:PutItem",
+        "dynamodb:UpdateItem",
+        "dynamodb:BatchWriteItem",
+    }
+    denied = set(statement["Condition"]["ForAnyValue:StringEquals"]["dynamodb:Attributes"])
+    assert {
+        "repo", "gsi2pk", "gsi2sk", "gsi1sk", "sessionKey", "harness", "baseRef", "createdBy",
+        "artifactPrefix", "prompt", "jobType", "reviewPr",
+    } <= denied  # fmt: skip
+    assert denied.isdisjoint(CONTAINER_WRITTEN_ATTRIBUTES)
+
+
+@pytest.mark.parametrize("harness", ["claude", "codex", "kiro"])
+def test_runtime_shared_state_writes_are_confined_to_the_writers_own_key_segment(
+    runtime_template: Template, harness: str
+) -> None:
+    # T006: sessions/ and caches/ are read harness-wide, but a session may only write under a
+    # key segment equal to its own id, which is what makes the writer id in a key trustworthy.
+    role = f"agent-forge-dev-runtime-{harness}"
+    sid = "${aws:AgentCoreRuntimeSourceSid}"
+    writes = json.dumps(_statement(runtime_template, role, "ArtifactAccess")["Resource"])
+    assert f"/sessions/{harness}/*/{sid}/*" in writes
+    assert f"/caches/{harness}/*/{sid}/*" in writes
+    assert f'/sessions/{harness}/*"' not in writes and f'/caches/{harness}/*"' not in writes
+    read = _statement(runtime_template, role, "SharedStateRead")
+    assert read["Action"] == "s3:GetObject"
+    rendered = json.dumps(read["Resource"])
+    assert f'/sessions/{harness}/*"' in rendered and f'/caches/{harness}/*"' in rendered
+
+
+def test_unscoped_stages_keep_harness_wide_shared_writes_but_still_deny_trust_writes() -> None:
+    deployment = Deployment(
+        _app(appName="agent-forge", stage="dev", harnesses="claude", sessionScopedIam="false")
+    )
+    template = Template.from_stack(deployment.runtime)
+    role = "agent-forge-dev-runtime-claude"
+    writes = json.dumps(_statement(template, role, "ArtifactAccess")["Resource"])
+    assert '/caches/claude/*"' in writes and '/sessions/claude/*"' in writes
+    assert _statement(template, role, "DenyJobTrustAttributeWrites")["Effect"] == "Deny"
+
+
 def test_broker_and_lookup_demand_attestation_and_may_read_only_attestation_objects(
     runtime_template: Template,
 ) -> None:

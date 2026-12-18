@@ -34,6 +34,7 @@ the container gets a code and a remedy instead of a Lambda ``FunctionError`` wra
 
 from __future__ import annotations
 
+import fnmatch
 import json
 import logging
 import os
@@ -55,6 +56,12 @@ TABLE = os.environ["FORGE_JOBS_TABLE"]
 GIT_SECRET_ARN = os.environ["FORGE_GIT_SECRET_ARN"]
 BUCKET = os.environ.get("FORGE_ARTIFACTS_BUCKET", "")
 REQUIRE_ATTESTATION = os.environ.get("FORGE_REQUIRE_ATTESTATION", "false").lower() == "true"
+#: The stage allowlist (``allowedRepos`` context, T018), the same globs the submit API and the
+#: webhook enforce. Empty means unrestricted. Checked here too so a tampered job record cannot
+#: turn the broker into a minter for any repository the GitHub App can reach.
+ALLOWED_REPOS = tuple(
+    r.strip() for r in os.environ.get("FORGE_ALLOWED_REPOS", "").split(",") if r.strip()
+)
 
 GITHUB_API = "https://api.github.com"
 JWT_IAT_SKEW_SEC = 60
@@ -109,6 +116,8 @@ def _vend(job_id: str, repo: str, nonce: str) -> dict[str, str]:
         raise BrokerRefusal("BadRequest", "jobId must be a UUID")
     if not _REPO.match(repo):
         raise BrokerRefusal("BadRequest", "repo must be owner/name")
+    if ALLOWED_REPOS and not any(fnmatch.fnmatchcase(repo, p) for p in ALLOWED_REPOS):
+        raise BrokerRefusal("RepoNotAllowed", f"{repo} is not in this stage's allowedRepos")
     _attest(job_id, nonce)
 
     job = _load_job(job_id)
@@ -133,7 +142,12 @@ def _vend(job_id: str, repo: str, nonce: str) -> dict[str, str]:
     user_email = secret.get("userEmail", "")
 
     if provider == "github-app":
-        token, expires_at = _mint_installation_token(secret, repo=repo)
+        # A review job reads code and writes a review and a status; it never pushes. Its token
+        # carries no Contents write, so code from the reviewed PR that the reviewer runs (T-006
+        # class) cannot turn the review's credential into a push. jobType is one of the
+        # attributes the runtime role may not write (DenyJobTrustAttributeWrites).
+        permissions = REVIEW_TOKEN_PERMISSIONS if job.get("jobType") == "review" else None
+        token, expires_at = _mint_installation_token(secret, repo=repo, permissions=permissions)
     else:
         token = secret.get("token", "")
         if not token or token == "REPLACE_ME":  # nosec B105 - placeholder literal
@@ -174,7 +188,7 @@ def _load_job(job_id: str) -> dict[str, str] | None:
     response = _ddb.get_item(
         TableName=TABLE,
         Key={"pk": {"S": f"JOB#{job_id}"}, "sk": {"S": "META"}},
-        ProjectionExpression="#s, repo",
+        ProjectionExpression="#s, repo, jobType",
         ExpressionAttributeNames={"#s": "status"},
         ConsistentRead=True,
     )
@@ -201,7 +215,48 @@ def _git_secret() -> dict[str, str]:
     return _secret_cache
 
 
-def _mint_installation_token(secret: dict[str, str], *, repo: str) -> tuple[str, str]:
+#: What a review job's installation token may do: clone and fetch the PR ref (contents read),
+#: read the PR and post the review or its comment fallback (pull_requests write), and set the
+#: forge/review commit status (statuses write). Metadata read is implicit.
+REVIEW_TOKEN_PERMISSIONS: dict[str, str] = {
+    "contents": "read",
+    "pull_requests": "write",
+    "statuses": "write",
+}
+
+
+def _mint_installation_token(
+    secret: dict[str, str], *, repo: str, permissions: dict[str, str] | None = None
+) -> tuple[str, str]:
+    """Mint a one-hour token for ``repo``, narrowed to ``permissions`` when given.
+
+    GitHub answers 422 when a requested permission exceeds what the App was granted. The App
+    setup asks for Commit statuses but does not enforce it, so a narrowed request that is
+    refused is retried once without ``statuses``: the review then posts with no status, which
+    is what such an App got before (the runner reports the unset status). It is never retried
+    with wider permissions.
+    """
+    try:
+        return _mint_once(secret, repo=repo, permissions=permissions)
+    except _MintHttpError as error:
+        if error.status == 422 and permissions and "statuses" in permissions:
+            narrower = {k: v for k, v in permissions.items() if k != "statuses"}
+            try:
+                return _mint_once(secret, repo=repo, permissions=narrower)
+            except _MintHttpError as retry_error:
+                error = retry_error
+        raise BrokerRefusal("GitHubRefused", _mint_failure(error.status, repo=repo)) from None
+
+
+class _MintHttpError(Exception):
+    def __init__(self, status: int) -> None:
+        super().__init__(status)
+        self.status = status
+
+
+def _mint_once(
+    secret: dict[str, str], *, repo: str, permissions: dict[str, str] | None
+) -> tuple[str, str]:
     app_id = secret.get("appId", "")
     installation_id = secret.get("installationId", "")
     private_key = secret.get("privateKey", "")
@@ -231,7 +286,9 @@ def _mint_installation_token(secret: dict[str, str], *, repo: str) -> tuple[str,
     repo_name = repo.split("/", 1)[1]
     request = urllib.request.Request(  # noqa: S310 - fixed https host
         f"{GITHUB_API}/app/installations/{installation_id}/access_tokens",
-        data=json.dumps({"repositories": [repo_name]}).encode(),
+        data=json.dumps(
+            {"repositories": [repo_name], **({"permissions": permissions} if permissions else {})}
+        ).encode(),
         method="POST",
         headers={
             "Authorization": f"Bearer {app_jwt}",
@@ -245,7 +302,7 @@ def _mint_installation_token(secret: dict[str, str], *, repo: str) -> tuple[str,
         with urllib.request.urlopen(request, timeout=HTTP_TIMEOUT_SEC) as response:  # noqa: S310  # nosec B310 - fixed https URL to the GitHub API  # nosemgrep: dynamic-urllib-use-detected
             body = json.loads(response.read())
     except urllib.error.HTTPError as error:
-        raise BrokerRefusal("GitHubRefused", _mint_failure(error.code, repo=repo)) from None
+        raise _MintHttpError(error.code) from None
     except urllib.error.URLError as error:
         raise BrokerRefusal(
             "GitHubUnreachable",

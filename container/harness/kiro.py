@@ -59,9 +59,9 @@ STATE_DIR = "/state/kiro"
 
 # MCP: nothing on this argv. Kiro discovers MCP servers from ``KIRO_HOME/settings/mcp.json``,
 # which Dockerfile.kiro bakes from ``container/config/mcp-aws-docs.json`` — the docs-only
-# AWS-documentation server (no AWS credentials, ADR-0007). Baking it inside the checkpointed
-# state dir is deliberate and safe: session restore untars *over* ``/state/kiro`` without
-# clearing it, and the file rides along in the first checkpoint, so it survives resumes.
+# AWS-documentation server (no AWS credentials, ADR-0007). It survives resumes because a
+# checkpoint carries only the transcript paths (``forge.artifacts.SESSION_STATE_PATHS``);
+# ``settings/`` is never archived or restored, so a checkpoint cannot replace it.
 
 #: Secrets Manager key (docs/CONTRACT.md §4.4) and the env var the CLI reads — same name here,
 #: unlike Codex.

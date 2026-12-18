@@ -37,6 +37,33 @@ RUNTIME_NAME_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9_]{0,47}$")
 # session is reclaimed after a job finishes (ADR-0004).
 IDLE_SESSION_TIMEOUT = cdk.Duration.minutes(15)
 
+#: META attributes only the API writes (lambdas/api/submission.py, record_ci, cancel) and that
+#: other components trust; the runtime role is explicitly denied writing any of them (T003/T004,
+#: see DenyJobTrustAttributeWrites). Never add an attribute container/forge/store.py writes —
+#: the Deny would fail that write.
+TRUST_ATTRIBUTES: tuple[str, ...] = (
+    "repo",
+    "gsi1sk",
+    "gsi2pk",
+    "gsi2sk",
+    "jobId",
+    "sessionKey",
+    "harness",
+    "baseRef",
+    "prompt",
+    "specPath",
+    "jobType",
+    "reviewPr",
+    "createdAt",
+    "createdBy",
+    "artifactPrefix",
+    "attempt",
+    "eventSeq",
+    "triggeredBy",
+    "cancelRequestedAt",
+    "ci",
+)
+
 
 def sandbox_role_arn(config: ForgeConfig) -> str:
     """ARN of the sandbox-account role an agent may assume, or ``""`` when no sandbox is set.
@@ -310,6 +337,55 @@ class HarnessRuntime(Construct):
                 ),
             )
         )
+        # LeadingKeys confines a session to its own JOB#<id> items, but not to the attributes
+        # it may write on them (T003/T004/T006). The broker (repo), the lookup Lambda (caller's
+        # repo, gsi2), the webhook resume path (sessionKey, harness, baseRef) and the API's
+        # ownership checks (createdBy) all trust attributes of this job's META item that only
+        # the API writes at submission, so a hostile job must not be able to rewrite them —
+        # e.g. set its own `repo` to another repository and be vended that repository's token.
+        # The container's own writes (forge/store.py) name only status, gsi1pk, startedAt,
+        # runtimeSessionId, runtimeArn, finishedAt, result, usage, needsAttention, error,
+        # progress, model, authorModel and workBranch on META, and pk, sk, seq, at, type,
+        # message, data, ttl on EVENT# items; none is listed here. For UpdateItem,
+        # dynamodb:Attributes is the attributes the update names, and for PutItem every
+        # attribute of the item; pk/sk always appear, so they are not listed. Residual: a
+        # PutItem may still *replace* META with an item that carries none of these, which
+        # erases rather than forges them (the broker then refuses: requested repo != META repo).
+        role.add_to_policy(
+            iam.PolicyStatement(
+                sid="DenyJobTrustAttributeWrites",
+                effect=iam.Effect.DENY,
+                actions=[
+                    "dynamodb:PutItem",
+                    "dynamodb:UpdateItem",
+                    "dynamodb:BatchWriteItem",
+                ],
+                resources=[jobs_table.table_arn],
+                conditions={
+                    "ForAnyValue:StringEquals": {"dynamodb:Attributes": list(TRUST_ATTRIBUTES)}
+                },
+            )
+        )
+        # Shared prefixes, writer-scoped (T006). sessions/<harness>/ and caches/<harness>/ are
+        # read harness-wide because a chain of jobs shares them (CONTRACT §3), but when scoped a
+        # session may only WRITE under a key segment equal to its own id:
+        # `<kind>/<harness>/<hash>/<jobId>/...`. That makes the job id in a key the writer, and
+        # forge/artifacts.py restores only from a writer the lookup Lambda confirms is a job of
+        # the same repository — so a job on repository A can no longer plant hooks, settings or
+        # a poisoned node_modules into repository B's next job. The `*` before `${sid}` matches
+        # across `/` too, which is why the restore side accepts only the exact
+        # `<prefix><uuid>/<leaf>` shape.
+        shared_writes = (
+            [
+                f"{artifacts_bucket.bucket_arn}/sessions/{self.harness}/*/{sid}/*",
+                f"{artifacts_bucket.bucket_arn}/caches/{self.harness}/*/{sid}/*",
+            ]
+            if scoped
+            else [
+                f"{artifacts_bucket.bucket_arn}/sessions/{self.harness}/*",
+                f"{artifacts_bucket.bucket_arn}/caches/{self.harness}/*",
+            ]
+        )
         role.add_to_policy(
             iam.PolicyStatement(
                 sid="ArtifactAccess",
@@ -319,10 +395,20 @@ class HarnessRuntime(Construct):
                     "s3:AbortMultipartUpload",
                     "s3:ListMultipartUploadParts",
                 ],
-                # Prefix-scoped: this job's artifacts (its own prefix only, when scoped), this
-                # harness's session state and caches, never another harness's (CONTRACT §3).
+                # Prefix-scoped: this job's artifacts (its own prefix only, when scoped) and its
+                # own writes to this harness's session state and caches, never another
+                # harness's (CONTRACT §3).
+                resources=[f"{artifacts_bucket.bucket_arn}/jobs/{sid if scoped else '*'}/*"]
+                + shared_writes,
+            )
+        )
+        role.add_to_policy(
+            iam.PolicyStatement(
+                sid="SharedStateRead",
+                actions=["s3:GetObject"],
+                # Every writer's checkpoints and caches on this harness: provenance is checked
+                # by the reader, not by IAM, because the reader is what knows its repository.
                 resources=[
-                    f"{artifacts_bucket.bucket_arn}/jobs/{sid if scoped else '*'}/*",
                     f"{artifacts_bucket.bucket_arn}/sessions/{self.harness}/*",
                     f"{artifacts_bucket.bucket_arn}/caches/{self.harness}/*",
                 ],

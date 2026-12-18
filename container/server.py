@@ -237,20 +237,28 @@ def _build_runner(session_id: str, job_id: str) -> JobRunner:
         settings.artifacts_bucket, job_id, client=aws.client("s3", config=config)
     )
     lambda_client = aws.client("lambda", config=config)
+    lookup = JobLookup(
+        settings.job_lookup_arn, job_id, attestation=attestation, client=lambda_client
+    )
     return JobRunner(
         settings=settings,
         adapter=get_adapter(settings.harness),
         store=JobStore(settings.jobs_table, client=aws.client("dynamodb", config=config)),
+        # job_id is the writer id stamped into session/cache keys — the only one this
+        # session's role may PutObject under — and the lookup is what confirms another
+        # writer was a job of this repository before its shared state is restored (T006).
         artifacts=ArtifactStore(
-            settings.artifacts_bucket, settings.harness, client=aws.client("s3", config=config)
+            settings.artifacts_bucket,
+            settings.harness,
+            client=aws.client("s3", config=config),
+            job_id=job_id,
+            lookup=lookup,
         ),
         secrets=SecretResolver(client=aws.client("secretsmanager", config=config)),
         git_broker=GitCredentialBroker(
             settings.git_broker_arn, attestation=attestation, client=lambda_client
         ),
-        lookup=JobLookup(
-            settings.job_lookup_arn, job_id, attestation=attestation, client=lambda_client
-        ),
+        lookup=lookup,
         runtime_arn=os.environ.get("FORGE_RUNTIME_ARN", ""),
     )
 

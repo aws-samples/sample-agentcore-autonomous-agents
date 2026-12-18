@@ -170,6 +170,8 @@ def pull_request(token: str, repo: str, number: int) -> dict[str, Any]:
         "title": str(data.get("title") or ""),
         "headRef": str(head.get("ref") or ""),
         "headSha": str(head.get("sha") or ""),
+        # Empty when the head repository is gone (a deleted fork): callers fail closed on it.
+        "headRepo": str((head.get("repo") or {}).get("full_name") or ""),
     }
 
 
@@ -189,12 +191,20 @@ def post_issue_comment(token: str, repo: str, number: int, body: str) -> bool:
     return 200 <= status < 300
 
 
+#: ``author_association`` values whose feedback may enter a resume prompt. On a public
+#: repository anyone can comment on a PR; the webhook only lets a collaborator TRIGGER a
+#: resume, so without this filter an outsider's comment would still be quoted verbatim into
+#: the prompt of an agent that runs Bash and pushes (threat-model T007, prompt injection).
+TRUSTED_ASSOCIATIONS = frozenset({"OWNER", "MEMBER", "COLLABORATOR"})
+
+
 def review_feedback(token: str, repo: str, number: int, *, ignore_login: str) -> str:
-    """Every piece of human feedback on a PR, verbatim with author and timestamp (§6.2).
+    """Every piece of trusted human feedback on a PR, verbatim with author and timestamp (§6.2).
 
     Reviews (their top-level bodies), inline review comments, and issue comments are all
     collected; entries authored by ``ignore_login`` — forge's own identity — are dropped so a
-    resume prompt never quotes the platform back at itself.
+    resume prompt never quotes the platform back at itself, and so is every entry whose
+    ``author_association`` is not in ``TRUSTED_ASSOCIATIONS`` (missing counts as untrusted).
     """
     sections: list[str] = []
 
@@ -203,6 +213,8 @@ def review_feedback(token: str, repo: str, number: int, *, ignore_login: str) ->
 
     def _add(kind: str, entry: dict[str, Any], body: str, location: str = "") -> None:
         if not body.strip() or _author(entry) == ignore_login:
+            return
+        if str(entry.get("author_association") or "").upper() not in TRUSTED_ASSOCIATIONS:
             return
         stamp = str(entry.get("submitted_at") or entry.get("created_at") or "")
         where = f" on {location}" if location else ""

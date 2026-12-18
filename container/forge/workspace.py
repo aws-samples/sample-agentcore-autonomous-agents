@@ -303,6 +303,34 @@ class Workspace:
     def has_changes(self) -> bool:
         return bool(self._run("status", "--porcelain").stdout.strip())
 
+    def tracked_paths(self, *pathspecs: str) -> list[str]:
+        """The tracked files matching ``pathspecs`` at HEAD's index, e.g. a committed verdict.
+
+        Tracked status matters because ``.git/info/exclude`` hides only UNTRACKED files: a file
+        the PR head commits is in the checkout whatever the exclude list says (CONTRACT §4.6).
+        """
+        if not pathspecs:
+            return []
+        listed = self._run("ls-files", "-z", "--", *pathspecs)
+        return [path for path in listed.stdout.split("\0") if path]
+
+    def hide_local_deletions(self, paths: Iterable[str]) -> None:
+        """Keep files the platform deleted from a review checkout out of ``git status``.
+
+        A review deletes the PR's harness config before the reviewer starts (§4.6). Left alone,
+        each tracked deletion shows as `` D`` and a reviewer running ``git status`` would
+        reasonably report "this PR deletes CLAUDE.md". ``--skip-worktree`` tells git to stop
+        comparing those index entries with the working tree. Index-local, like the exclude
+        file: nothing here can be pushed, and a review never commits.
+        """
+        literal = [f":(literal){path}" for path in paths if path]
+        if not literal:
+            return
+        tracked = self.tracked_paths(*literal)
+        # Chunked so a large deleted tree cannot overflow the argv limit.
+        for start in range(0, len(tracked), 200):
+            self._run("update-index", "--skip-worktree", "--", *tracked[start : start + 200])
+
     def commit_all(self, message: str) -> str | None:
         """Stage and commit everything. Returns the commit sha, or None if nothing changed."""
         if not self.has_changes():
@@ -533,6 +561,7 @@ class Workspace:
             "body": str(data.get("body") or ""),
             "headRef": str(head.get("ref") or ""),
             "headSha": str(head.get("sha") or ""),
+            "headRepo": str((head.get("repo") or {}).get("full_name") or ""),
             "baseRef": str((data.get("base") or {}).get("ref") or ""),
             "authorLogin": str(user.get("login") or ""),
         }

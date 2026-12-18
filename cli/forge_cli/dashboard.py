@@ -134,6 +134,14 @@ _CONTENT_TYPES: Final[dict[str, str]] = {
 _DEFAULT_CONTENT_TYPE: Final[str] = "application/octet-stream"
 
 _JSON_CONTENT_TYPE: Final[str] = "application/json"
+#: Sent on every response. No 'unsafe-inline' anywhere: the Vite build emits only external
+#: module scripts and stylesheets (web/index.html), and React sets style props through the
+#: CSSOM, which style-src does not govern.
+CONTENT_SECURITY_POLICY: Final[str] = (
+    "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; "
+    "connect-src 'self'; font-src 'self'; object-src 'none'; base-uri 'none'; "
+    "form-action 'none'; frame-ancestors 'none'"
+)
 
 
 # --- the bundle (CONTRACT §8.1) ---------------------------------------------------------------
@@ -578,6 +586,10 @@ class _DashboardHandler(BaseHTTPRequestHandler):
         # The SPA is the only client; nothing here may be framed by a page.
         self.send_header("X-Frame-Options", "DENY")
         self.send_header("Referrer-Policy", "no-referrer")
+        # What web/index.html promises: the bundle has no inline script or style, so a strict
+        # policy costs nothing and turns any future injection of job/PR text into the DOM
+        # (both are written by code running in a job) into a blocked request, not a script.
+        self.send_header("Content-Security-Policy", CONTENT_SECURITY_POLICY)
         self.end_headers()
         if not head_only:
             self.wfile.write(payload)

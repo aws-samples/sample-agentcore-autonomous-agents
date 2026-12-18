@@ -21,6 +21,7 @@ it was made with, so replaying one after a backoff risks a skew rejection.
 from __future__ import annotations
 
 import random
+import re
 import time
 from collections.abc import Callable, Mapping
 from enum import StrEnum
@@ -642,7 +643,7 @@ class ForgeClient:
         if response.status_code == 204 or not response.content:
             return {}
         try:
-            body = response.json()
+            body = _json(response)
         except ValueError as exc:
             raise ApiError(
                 f"The API returned non-JSON content for {response.request.url.path}."
@@ -652,9 +653,36 @@ class ForgeClient:
         return body
 
 
+#: C0 controls except tab and newline, DEL, and C1 controls. Job events, summaries and PR
+#: titles are written by the harness — that is, by whatever runs in a job's microVM — and a
+#: raw ESC/OSC sequence printed to a terminal can retitle it, hide or rewrite earlier output,
+#: plant a fake hyperlink, or (OSC 52) write the clipboard. Rich passes them through, so every
+#: string the API returns is cleaned once, here, before any renderer sees it.
+_CONTROL_CHARS = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
+
+
+def strip_controls(text: str) -> str:
+    return _CONTROL_CHARS.sub("", text)
+
+
+def _clean(value: Any) -> Any:
+    if isinstance(value, str):
+        return strip_controls(value)
+    if isinstance(value, list):
+        return [_clean(item) for item in value]
+    if isinstance(value, dict):
+        return {_clean(key): _clean(item) for key, item in value.items()}
+    return value
+
+
+def _json(response: httpx.Response) -> Any:
+    """``response.json()`` with every string stripped of terminal control characters."""
+    return _clean(response.json())
+
+
 def _render_resume_candidates(response: httpx.Response) -> str:
     try:
-        candidates = response.json()["error"]["candidates"]
+        candidates = _json(response)["error"]["candidates"]
     except Exception:  # noqa: BLE001 - rendering detail must never mask the refusal itself
         return ""
     if not isinstance(candidates, list) or not candidates:
@@ -687,9 +715,9 @@ def _retry_after_seconds(response: httpx.Response) -> float | None:
 
 def _error_fields(response: httpx.Response) -> tuple[str, str]:
     try:
-        body = response.json()
+        body = _json(response)
     except ValueError:
-        return "HttpError", response.text.strip()[:500] or response.reason_phrase
+        return "HttpError", strip_controls(response.text.strip()[:500]) or response.reason_phrase
     if isinstance(body, dict):
         error = body.get("error")
         if isinstance(error, dict):

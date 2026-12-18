@@ -133,10 +133,9 @@ ENV KIRO_HOME=/state/kiro \
     FORGE_TOOLCHAIN="python 3.12 (default), 3.13 and 3.14 (auto-selected from .python-version/requires-python); node 22 (default) and 24 (/opt/node24/bin/node); aws-cdk CLI; uv; git; ripgrep"
 
 # Docs-only MCP config (ADR-0007), same server as config/mcp-aws-docs.json names for the other
-# two harnesses; Kiro reads it from KIRO_HOME/settings/mcp.json. Baking it under /state/kiro is
-# safe across resumes: session restore extracts the checkpoint tarball *over* /state/kiro
-# without clearing it, and the baked file is swept into the first checkpoint anyway, so it
-# survives both a fresh container and a restored one.
+# two harnesses; Kiro reads it from KIRO_HOME/settings/mcp.json. It survives resumes because a
+# checkpoint carries only the session-transcript paths (forge.artifacts.SESSION_STATE_PATHS):
+# settings/ is never archived or restored, so a checkpoint cannot replace this file.
 COPY config/mcp-aws-docs.json /state/kiro/settings/mcp.json
 
 RUN useradd --create-home --uid 1001 forge \

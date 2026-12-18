@@ -675,4 +675,8 @@ def test_the_repo_allowlist_reaches_only_the_job_starting_functions() -> None:
         for fn in template.find_resources("AWS::Lambda::Function").values()
         if "FORGE_ALLOWED_REPOS" in fn["Properties"]["Environment"]["Variables"]
     }
-    assert carriers == {"agent-forge-dev-api-submit", "agent-forge-dev-api-webhook"}
+    assert carriers == {
+        "agent-forge-dev-api-submit",
+        "agent-forge-dev-api-read",
+        "agent-forge-dev-api-webhook",
+    }

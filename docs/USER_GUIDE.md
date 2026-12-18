@@ -359,8 +359,11 @@ and a rubric (`--rubric <path-in-repo>`, else the default: does it do what was a
 nothing else; what could break; are security-governed paths touched — globs from
 `.forge/review-paths.txt`; were tests run). The verdict lands as a GitHub PR review, a
 `forge/review` commit status on the head SHA, and `result.outcome` on the job. A missing or
-malformed verdict **fails closed** to `request_changes`. Forge never merges — wire the
-`forge/review` status into the repo's own branch protection if you want it to gate.
+malformed verdict **fails closed** to `request_changes`. Forge never merges.
+
+**`forge/review` is advisory.** The reviewer is a model reading the diff, and the diff's content
+can influence its verdict. If you add the status to branch protection, also require an approving
+review from a person; do not let `forge/review` alone allow a merge.
 
 **The commit status needs App mode.** Writing a commit status requires `statuses: write` on a
 GitHub App (or `repo:status` on a classic PAT, which `forge configure` refuses as over-scoped).

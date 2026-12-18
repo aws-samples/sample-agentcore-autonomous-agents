@@ -11,7 +11,7 @@ harness runs with its approval prompts disabled, because there is nobody to answ
 
 | Harness | Flag used |
 |---|---|
-| Claude Code | `--permission-mode acceptEdits --permission-prompts none --allowedTools Bash,WebFetch,mcp__aws_docs` — the explicit allow exists because `acceptEdits` covers file edits only; without it Bash/WebFetch/MCP were silently denied (found 2026-10-28). The git token *variable* is withheld from the harness env, which closes the casual push path; it is not a hard boundary, since a harness can reach the git secret through the runtime role's own credentials (ADR-0009). |
+| Claude Code | `--permission-mode acceptEdits --permission-prompts none --allowedTools Bash,WebFetch,mcp__aws_docs` — the explicit allow exists because `acceptEdits` covers file edits only; without it Bash/WebFetch/MCP were silently denied (found 2026-10-28). The git token *variable* is withheld from the harness env, which closes the casual push path. It is not a hard boundary, but the reach behind it is bounded: no runtime role can read the git secret (ADR-0011), so code in the microVM can obtain only its own job's one-hour token for its own repository, and for a review job that token cannot push. Review jobs also run with `--setting-sources user` and with the PR's harness config removed from the checkout, so the reviewed PR cannot add hooks or settings. |
 | Codex | `--sandbox workspace-write --ask-for-approval never` |
 | Kiro | `--trust-all-tools` |
 

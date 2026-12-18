@@ -13,6 +13,8 @@ Three things about this harness drive the shape of this module:
    silently denied under `--permission-prompts none`, so agents could neither run tests nor use
    the baked docs MCP (found by the first real audit job, 2026-10-28). `--bare` is likewise not
    passed, because it would skip the `AGENTS.md` this platform generates to steer the run.
+   Review jobs add `--setting-sources user` so the PR under review cannot configure its
+   reviewer through `.claude/` settings (see :meth:`build_command`).
 2. **We choose the session id.** `--session-id <uuid>` accepts a caller-supplied UUID, so the
    id is derived deterministically from `job_id`. That makes the S3 session checkpoint key and
    the harness's own session id the same value, so a resume never has to discover one from the
@@ -250,6 +252,15 @@ class ClaudeAdapter(HarnessAdapter):
             # auditable from this file, and never chosen by whatever repository was checked out.
             "--strict-mcp-config",
         ]
+        if job.is_review:  # nosemgrep: is-function-without-parentheses
+            # Review jobs only (CONTRACT §4.6): the checkout is the PR head, which the reviewed
+            # change controls. Project and local settings (`.claude/settings.json`,
+            # `.claude/settings.local.json`) can carry hooks, permission rules and env, so
+            # loading them would let the PR under review reconfigure its own reviewer. `user`
+            # keeps the image's own config under CLAUDE_CONFIG_DIR. The runner also deletes
+            # those files from the review checkout; this flag is the second layer. Author jobs
+            # keep the default sources: a repository's own Claude config is a feature there.
+            argv += ["--setting-sources", "user"]
         if (workdir / self.instruction_filename).exists():
             # Steering is passed explicitly, never left to discovery. Transcript forensics on
             # job ac971b1e (2026-10-28, 501 records) found ZERO occurrences of any distinctive

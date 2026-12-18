@@ -47,7 +47,7 @@ FORGE_BRANCH_PREFIX = "forge/"
 #: (CONTRIBUTOR, FIRST_TIME_CONTRIBUTOR, NONE) can be any account on a public repository, so
 #: their review or ``@forge address`` comment is acknowledged but never started (threat-model
 #: T007). Compared upper-cased, since GitHub sends these in upper case.
-_TRUSTED_ASSOCIATIONS = frozenset({"OWNER", "MEMBER", "COLLABORATOR"})
+_TRUSTED_ASSOCIATIONS = github_client.TRUSTED_ASSOCIATIONS
 
 #: Idempotency and loop-bound bookkeeping live in the jobs table under their own key prefixes,
 #: TTL'd like events so they cannot accumulate forever.
@@ -340,6 +340,12 @@ def _handle_check_suite(payload: dict[str, Any]) -> dict[str, Any]:
     if job is None:
         return _response(200, f"ignored: no job found for {repo}@{branch}")
     job_id = str(job.get("jobId") or "")
+    # The branch NAME is public (forge/<8 chars of the job id>) and a fork can run CI on a
+    # branch of the same name, so the name alone would let anyone overwrite a job's CI
+    # verdict. Only a suite on the commit this job itself pushed is that job's CI.
+    result = job.get("result") if isinstance(job.get("result"), dict) else {}
+    if not sha or str(result.get("commitSha") or "") != sha:
+        return _response(200, f"ignored: {sha[:12]} is not the commit job {job_id} pushed")
 
     existing = job.get("ci") if isinstance(job.get("ci"), dict) else {}
     if (
@@ -383,6 +389,14 @@ def _handle_pull_request(payload: dict[str, Any], secret: dict[str, str]) -> dic
     repo = str((payload.get("repository") or {}).get("full_name") or "")
     if not head_ref.startswith(FORGE_BRANCH_PREFIX) or not (repo and head_sha):
         return _response(200, "ignored: not a forge branch")
+    # The branch NAME is attacker-chosen: anyone can open a PR from a fork whose branch is
+    # called forge/*. Only a head in this repository itself (where only forge and write
+    # collaborators can push) may start a review; a reviewer runs Bash against the checked-out
+    # head, so a fork head would be untrusted code executed with the job's credentials.
+    # Missing head repo (fork deleted) fails closed.
+    head_repo = str((head.get("repo") or {}).get("full_name") or "")
+    if head_repo.lower() != repo.lower():
+        return _response(200, "ignored: PR head is not in this repository (fork)")
     pr_number = int(pr.get("number") or 0)
     pr_url = str(pr.get("html_url") or "")
     if not _claim_sha(repo, head_sha):
@@ -411,6 +425,7 @@ def _handle_feedback(
             return _response(200, "ignored: reviewer is not a trusted collaborator")
         pr = payload.get("pull_request") or {}
         head_ref = str((pr.get("head") or {}).get("ref") or "")
+        head_repo = str(((pr.get("head") or {}).get("repo") or {}).get("full_name") or "")
         pr_number = int(pr.get("number") or 0)
     else:  # issue_comment
         comment = payload.get("comment") or {}
@@ -426,10 +441,15 @@ def _handle_feedback(
         pr_number = int(issue.get("number") or 0)
         # The issue payload has no head ref; one PR read resolves it.
         token = github_client.resolve_token(secret, repo=repo)
-        head_ref = github_client.pull_request(token, repo, pr_number)["headRef"]
+        pr_read = github_client.pull_request(token, repo, pr_number)
+        head_ref = pr_read["headRef"]
+        head_repo = pr_read["headRepo"]
 
     if not head_ref.startswith(FORGE_BRANCH_PREFIX) or not (repo and pr_number):
         return _response(200, "ignored: not a forge branch")
+    # Same rule as the review trigger: a forge/* NAME on a fork's branch is not a forge PR.
+    if head_repo.lower() != repo.lower():
+        return _response(200, "ignored: PR head is not in this repository (fork)")
     pr_url = f"https://github.com/{repo}/pull/{pr_number}"
     if not _within_loop_bound(repo, pr_number, pr_url, secret):
         return _response(200, "loop bound reached; LOOP_EXHAUSTED published")

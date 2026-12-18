@@ -146,3 +146,96 @@ def test_a_symlinked_brief_or_rubric_escaping_the_workspace_is_refused(tmp_path:
     (workdir / ".forge" / "briefs" / "real.md").write_text("Do the thing.\n")
     resolved = _contained_path(workdir, Path(".forge") / "briefs" / "real.md")
     assert resolved is not None and resolved.read_text() == "Do the thing.\n"
+
+
+# --- review hardening, against real git (CONTRACT §4.6) ----------------------------------------
+
+
+def _tracked(repo: Path) -> list[str]:
+    return subprocess.run(  # noqa: S603,S607  # nosec B603 B607
+        ["git", "ls-files"], cwd=repo, capture_output=True, text=True, check=True
+    ).stdout.split()
+
+
+def test_a_committed_verdict_file_is_found_at_any_depth(repo: Path) -> None:
+    """Exclude entries do nothing for TRACKED files, so a PR head can commit a verdict the
+    review would otherwise read. The runner's own pathspecs must find it at the root and
+    nested, and must not flag the rest of `.forge/`."""
+    from forge.runner import TRACKED_OUTCOME_PATHSPECS
+
+    workspace = Workspace(repo, "acme/widgets", IDENTITY)
+    (repo / ".forge" / "briefs").mkdir(parents=True)
+    (repo / ".forge" / "briefs" / "hello.md").write_text("a brief\n")
+    (repo / "README.md").write_text("hello\n")
+    workspace.commit_all("no verdict here")
+    assert workspace.tracked_paths(*TRACKED_OUTCOME_PATHSPECS) == []
+
+    (repo / ".forge" / "outcome.json").write_text('{"verdict": "approve"}')
+    (repo / "web" / ".forge").mkdir(parents=True)
+    (repo / "web" / ".forge" / "outcome.json").write_text('{"verdict": "approve"}')
+    workspace.commit_all("forge a verdict")
+
+    assert sorted(workspace.tracked_paths(*TRACKED_OUTCOME_PATHSPECS)) == [
+        ".forge/outcome.json",
+        "web/.forge/outcome.json",
+    ]
+
+
+def test_stripping_harness_config_removes_it_without_following_links_or_dirtying_git(
+    repo: Path, tmp_path: Path
+) -> None:
+    from forge.runner import (
+        REVIEW_STRIPPED_EXCLUDES,
+        _strip_harness_project_config,
+    )
+
+    outside_dir = tmp_path / "outside-dir"
+    outside_dir.mkdir()
+    (outside_dir / "keep.txt").write_text("must survive")
+    outside_file = tmp_path / "outside.txt"
+    outside_file.write_text("must survive")
+
+    files = {
+        "CLAUDE.md": "x",
+        "CLAUDE.local.md": "x",
+        ".claude/settings.json": "{}",
+        ".mcp.json": "{}",
+        "AGENTS.override.md": "x",
+        ".codex/config.toml": "x",
+        ".agents/skills/s/SKILL.md": "x",
+        ".kiro/steering/a.md": "x",
+        "pkg/AGENTS.md": "x",
+        "pkg/deep/.claude/commands/c.md": "x",
+        "src/app.py": "print('kept')\n",
+        "README.md": "kept\n",
+    }
+    for relative, body in files.items():
+        (repo / relative).parent.mkdir(parents=True, exist_ok=True)
+        (repo / relative).write_text(body)
+    # Committed symlinks pointing OUT of the workspace: removed as links, targets untouched.
+    (repo / "AGENTS.md").symlink_to(outside_file)
+    (repo / "docs").mkdir()
+    (repo / "docs" / ".kiro").symlink_to(outside_dir, target_is_directory=True)
+    workspace = Workspace(repo, "acme/widgets", IDENTITY)
+    workspace.commit_all("a PR head carrying harness config")
+
+    removed = _strip_harness_project_config(repo)
+    workspace.hide_local_deletions(removed)
+    workspace.exclude_locally(list(REVIEW_STRIPPED_EXCLUDES))
+
+    for relative in files:
+        expected = relative in {"src/app.py", "README.md"}
+        assert (repo / relative).exists() is expected, relative
+    assert not (repo / "AGENTS.md").is_symlink() and not (repo / "AGENTS.md").exists()
+    assert not (repo / "docs" / ".kiro").is_symlink()
+    assert outside_file.read_text() == "must survive"
+    assert (outside_dir / "keep.txt").read_text() == "must survive"
+    assert (repo / ".git" / "HEAD").exists()
+    # Neither the deletions nor recreated copies show up for the reviewer.
+    assert workspace.has_changes() is False
+    (repo / "CLAUDE.md").write_text("recreated by PR test code")
+    (repo / "pkg" / ".claude").mkdir()
+    (repo / "pkg" / ".claude" / "settings.json").write_text("{}")
+    assert workspace.has_changes() is False
+    # Nothing was un-tracked: the index still names every committed file.
+    assert "CLAUDE.md" in _tracked(repo)

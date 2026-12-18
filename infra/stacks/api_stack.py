@@ -309,9 +309,10 @@ class ApiStack(cdk.Stack):
             "POWERTOOLS_METRICS_NAMESPACE": self.config.app_name,
             "POWERTOOLS_LOG_LEVEL": "INFO",
         }
-        if role in ("submit", "webhook") and self.config.allowed_repos:
+        if role in ("submit", "read", "webhook") and self.config.allowed_repos:
             # The stage repository allowlist is enforced on both entry points that start jobs
-            # (threat-model T018). Absent when unset, so the handler's default is "no limit".
+            # (threat-model T018), and on GET /prs (read), the other route that reads GitHub
+            # with the platform credential. Absent when unset, so the default is "no limit".
             env["FORGE_ALLOWED_REPOS"] = ",".join(self.config.allowed_repos)
         if role in ("submit", "read", "webhook") and self.git_secret_arn:
             # The §6.1 ambiguity guard (submit), GET /prs (read), and the §6.2 ingress

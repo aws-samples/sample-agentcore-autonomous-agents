@@ -222,7 +222,16 @@ class JobRunner:
         # resumed no-op would look like work). Found 2026-10-28: a 43-line review-loop fix
         # reported filesChanged 0 and a 0-byte diff.patch.
         start_sha = workspace.head_sha()
-        self.artifacts.restore_cache(job.repo, workdir)
+        restored_cache = self.artifacts.restore_cache(job.repo, workdir)
+        # A restored cache is platform scaffolding, like AGENTS.md: in a repository that does
+        # not gitignore node_modules/.venv, `git add -A` would otherwise commit the whole cache
+        # as the agent's work (job 0f9931ca pushed a restored .venv, 2026-12-18). Only paths
+        # the repository does not track are hidden, so a vendored tree it commits still diffs.
+        cache_excludes = (
+            [path for path in CACHE_PATHS if not workspace.tracked_paths(path)]
+            if restored_cache
+            else []
+        )
 
         # AGENTS.md is the single steering file that lets one repository drive any harness.
         # Kiro reads it natively; Claude Code's -p mode does not reliably auto-discover it
@@ -238,7 +247,7 @@ class JobRunner:
             generated.append(relative)
         # Excluded before the harness runs, so these never reach `git add -A` and the job's
         # diff contains only what the agent actually authored.
-        workspace.exclude_locally([*generated, *PLATFORM_SCRATCH_PATHS])
+        workspace.exclude_locally([*generated, *cache_excludes, *PLATFORM_SCRATCH_PATHS])
 
         self._emit(
             job,
@@ -377,6 +386,15 @@ class JobRunner:
         under the repo's default session key); a detached checkout of the PR head (nothing
         pushable); and the diff fetched from the provider, because the shallow clone has no
         merge base to diff against locally.
+
+        The PR head is attacker-controlled content (a forge/* PR is authored by an agent that
+        may have been prompt-injected), so the reviewed change must not be able to change its
+        reviewer's rubric, configuration, tools or verdict — only to argue with it (threat-model
+        T019, accepted). Hence: rubric from the base ref, harness project config stripped from
+        the checkout, a tracked verdict file refused, the head sha pinned across checkout and
+        diff, and no dependency cache in either direction. Not closed here: PR code the
+        reviewer runs with Bash shares its uid and can still rewrite files after the platform
+        writes them (T006-class).
         """
         pr_number = job.review_pr
         assert pr_number is not None  # guaranteed by JobSpec validation  # nosec B101 - invariant documented at the call site
@@ -386,31 +404,107 @@ class JobRunner:
         workdir = Path(self.settings.workspace_root) / job.job_id
         workspace = Workspace(workdir, job.repo, identity, refresh_token=refresh_git_token)
         workspace.clone(job.base_ref)
+        # The rubric and the governed-path list are read from the BASE ref, before the PR head
+        # is checked out: read after the checkout, both came from the change under review, which
+        # could then rewrite the questions it is judged by (CONTRACT §4.6; the PR may only try
+        # to persuade the reviewer, threat-model T019). _contained_path still applies.
+        rubric = _load_rubric(workdir, job)
         pr = workspace.get_pull_request(pr_number)
+        # Defence in depth behind the webhook's same-repo check: never check out, and never run
+        # the reviewer's Bash against, a head that lives in a fork. Fails closed on a missing
+        # head repo (a deleted fork).
+        if str(pr.get("headRepo") or "").lower() != job.repo.lower():
+            raise WorkspaceError(
+                f"pull request #{pr_number} head is not in {job.repo} (fork PRs are not reviewed)"
+            )
         head_sha = workspace.checkout_pull_request_head(pr_number)
+        # The checkout, the diff and the PR record are three separate provider reads, and a push
+        # between any two of them would get a verdict — and a success status on head_sha — for
+        # code nobody reviewed. So the PR must name the checked-out sha both before the diff
+        # fetch and after it; only then is the diff known to be head_sha's diff.
+        _require_head(pr, head_sha, pr_number)
         diff = workspace.get_pull_request_diff(pr_number)
-        self.artifacts.restore_cache(job.repo, workdir)
+        _require_head(workspace.get_pull_request(pr_number), head_sha, pr_number)
+        # No dependency-cache restore here, and no save below (unlike the author flow): the
+        # reviewer runs the PR's own code, so it must neither consume a cache an earlier run
+        # may have poisoned nor publish one that PR code built.
+
+        # A verdict the PR head itself TRACKS is a verdict the reviewed change wrote for
+        # itself. Exclude entries do nothing for tracked files, so refuse it before any harness
+        # runs: fail closed with request_changes and a failing status, stating why.
+        forged = workspace.tracked_paths(*TRACKED_OUTCOME_PATHSPECS)
+        if forged:
+            return self._publish_review_verdict(
+                job,
+                workspace,
+                pr,
+                head_sha,
+                {
+                    "verdict": "request_changes",
+                    "confidence": 0.0,
+                    "findings": [
+                        {
+                            "path": path[:512],
+                            "line": 0,
+                            "severity": "high",
+                            "note": "the PR commits the reviewer's verdict file",
+                        }
+                        for path in forged[:_MAX_REVIEW_FINDINGS]
+                    ],
+                    "summary": (
+                        "the pull request commits .forge/outcome.json, the file the reviewer's "
+                        "verdict is read from, so no review was run; remove it from the PR "
+                        "and push again. Failing closed."
+                    ),
+                },
+                harness_ran=False,
+                usage=Usage(),
+                result_status=JobStatus.FAILED,
+                error=("VerdictFileTracked", f"tracked verdict file(s): {', '.join(forged[:5])}"),
+                error_retryable=False,
+            )
 
         # The author job: the newest job whose work branch is the PR's head. Carries the brief
         # the reviewer judges the diff against, and the model the reviewer must differ from.
         author_job: dict[str, Any] = {}
         if pr["headRef"]:
             author_job = self.lookup.latest_job_for_branch(pr["headRef"]) or {}
+            # A branch name can outlive its job (deleted, then re-used for another PR). When the
+            # found job's own record names a DIFFERENT pull request, its brief is not this PR's
+            # brief. A job with no recorded PR yet (still finishing) is kept.
+            result_record = author_job.get("result")
+            recorded_pr = result_record.get("prUrl") if isinstance(result_record, dict) else None
+            if recorded_pr and recorded_pr != pr["url"]:
+                author_job = {}
         job = self._choose_review_model(job, author_job)
+
+        # Strip the checkout of harness-autoloaded project config before anything else is
+        # written: the PR head must not configure, steer or extend the tools of its reviewer.
+        # Deleting is safe (a review never commits); the deletions are hidden from git status
+        # and the names excluded, so the reviewer sees no unexplained changes.
+        removed = _strip_harness_project_config(workdir)
+        if removed:
+            workspace.hide_local_deletions(removed)
+            logger.info("removed harness project config from the review checkout: %s", removed)
+        _reset_review_scratch(workdir)
 
         # Context files, all under the excluded .forge/ channel so none can enter a commit —
         # and the review steering as AGENTS.md, written by the platform (not the adapter): a
         # repository's own AGENTS.md steers authors, not this reviewer.
         review_dir = workdir / ".forge" / "review"
-        review_dir.mkdir(parents=True, exist_ok=True)
         (review_dir / "diff.patch").write_text(diff)
         (review_dir / "brief.md").write_text(
             str(author_job.get("prompt") or "(the originating job's brief is not on record)")
         )
-        (workdir / "AGENTS.md").write_text(
-            _render_review_steering(job, pr, rubric=_load_rubric(workdir, job))
+        # Unlink first: write_text follows a symlink, so a committed AGENTS.md -> /dev/null (or
+        # -> a file elsewhere) would swallow or redirect the platform's steering. The strip
+        # above already removed it; this keeps the write safe on its own.
+        agents_md = workdir / "AGENTS.md"
+        agents_md.unlink(missing_ok=True)
+        agents_md.write_text(_render_review_steering(job, pr, rubric=rubric))
+        workspace.exclude_locally(
+            ["AGENTS.md", *PLATFORM_SCRATCH_PATHS, *REVIEW_STRIPPED_EXCLUDES]
         )
-        workspace.exclude_locally(["AGENTS.md", *PLATFORM_SCRATCH_PATHS])
         self.artifacts.put_text(job.job_id, "review-diff.patch", diff)
         self._emit(
             job,
@@ -428,7 +522,6 @@ class JobRunner:
             0.0,
             cumulative=self.adapter.cost_is_session_cumulative,
         )
-        self.artifacts.save_cache(job.repo, workdir, CACHE_PATHS)
 
         if timed_out:
             return JobResult(
@@ -445,10 +538,48 @@ class JobRunner:
             )
 
         harness_ok = self.adapter.run_succeeded(exit_code, transcript)
-        verdict = _read_review_outcome(workdir)
+        return self._publish_review_verdict(
+            job,
+            workspace,
+            pr,
+            head_sha,
+            _read_review_outcome(workdir),
+            harness_ran=True,
+            harness_ok=harness_ok,
+            usage=usage,
+            result_status=JobStatus.SUCCEEDED if harness_ok else JobStatus.FAILED,
+            error=None
+            if harness_ok
+            else ("HarnessFailed", self.adapter.exit_code_detail(exit_code)),
+            error_retryable=not harness_ok,
+            exit_code=exit_code,
+        )
+
+    def _publish_review_verdict(
+        self,
+        job: JobSpec,
+        workspace: Workspace,
+        pr: dict[str, Any],
+        head_sha: str,
+        verdict: dict[str, Any],
+        *,
+        harness_ran: bool,
+        usage: Usage,
+        result_status: JobStatus,
+        error: tuple[str, str] | None,
+        error_retryable: bool,
+        harness_ok: bool = False,
+        exit_code: int | None = None,
+    ) -> JobResult:
+        """Publish a verdict as the ``forge/review`` status and a PR review; build the result.
+
+        Shared by the normal path and the refused-before-running path, so both publish the same
+        way. ``harness_ok`` False means the verdict cannot approve, whatever it says.
+        """
+        pr_number = int(pr["number"])
         # Fail-closed composition: only a healthy run's explicit "approve" approves. A crashed
         # reviewer must read as a gate failure, never as silence that passes for consent.
-        approve = harness_ok and verdict["verdict"] == "approve"
+        approve = harness_ran and harness_ok and verdict["verdict"] == "approve"
 
         # Status first, so the review body can say plainly whether the machine-readable gate
         # exists — a missing gate that nobody mentions is the failure mode worth avoiding.
@@ -461,7 +592,11 @@ class JobRunner:
         published_as = workspace.post_pull_request_review(
             pr_number,
             approve=approve,
-            body=_review_body(job, verdict, harness_ok, commit_status=commit_status),
+            # Only a reviewer that ran and crashed gets the "did not finish cleanly" note; a
+            # refusal before running explains itself in the summary.
+            body=_review_body(
+                job, verdict, harness_ok or not harness_ran, commit_status=commit_status
+            ),
         )
         outcome: dict[str, Any] = {
             "status": verdict["verdict"],
@@ -491,20 +626,20 @@ class JobRunner:
         )
 
         summary = f"review of PR #{pr_number}: {verdict['verdict']} — {verdict['summary']}"
-        if not harness_ok:
+        if harness_ran and not harness_ok:
             summary = (
                 f"reviewer harness exited {exit_code}; failed closed with request_changes on "
                 f"PR #{pr_number}"
             )
         return JobResult(
-            status=JobStatus.SUCCEEDED if harness_ok else JobStatus.FAILED,
+            status=result_status,
             pr_url=pr["url"],
             summary=summary,
             usage=usage,
             outcome=outcome,
-            error_code=None if harness_ok else "HarnessFailed",
-            error_message=None if harness_ok else self.adapter.exit_code_detail(exit_code),
-            error_retryable=not harness_ok,
+            error_code=error[0] if error else None,
+            error_message=error[1] if error else None,
+            error_retryable=error_retryable,
         )
 
     def _choose_review_model(self, job: JobSpec, author_job: dict[str, Any]) -> JobSpec:
@@ -1201,6 +1336,70 @@ OUTCOME_FILE = Path(".forge") / "outcome.json"
 #: keeps the pattern valid — ``/**/`` matches at any depth including the root.
 PLATFORM_SCRATCH_PATHS: tuple[str, ...] = ("**/.forge/outcome.json", ".forge/review/")
 
+#: Project files and directories a harness CLI loads ON ITS OWN from the checkout, deleted from
+#: a review checkout before the reviewer starts (CONTRACT §4.6). The checkout is the PR head,
+#: so each of these would let the change under review steer, configure or extend the tools of
+#: its own reviewer — leaving the PR able to change the reviewer's rubric, settings or tools
+#: rather than only argue with it (the accepted residual, threat-model T019). Matched by
+#: name, case-insensitively, at ANY depth: several CLIs discover nested copies.
+#:
+#: - Claude Code: ``CLAUDE.md`` / ``CLAUDE.local.md`` (memory, nested copies load on demand),
+#:   ``.claude/`` (settings with hooks/permissions/env, commands, agents, skills, rules) and
+#:   ``.mcp.json``. The adapter's ``--strict-mcp-config`` and review-only
+#:   ``--setting-sources user`` already refuse some of these; deletion covers the memory files
+#:   and whatever a future CLI adds to ``.claude/``.
+#: - Codex: ``AGENTS.md`` and ``AGENTS.override.md`` (read root-to-cwd), ``.codex/`` (project
+#:   config layers, hooks, rules) and ``.agents/`` (``.agents/skills``, scanned cwd-to-root).
+#: - Kiro CLI: root and NESTED ``AGENTS.md`` (always-on steering), ``.kiro/`` (steering,
+#:   ``settings/mcp.json``, agents, hooks, skills), plus the ``.amazonq/`` / ``AmazonQ.md``
+#:   locations of the Amazon Q Developer CLI it succeeds, deleted defensively.
+#:
+#: The platform's own root ``AGENTS.md`` is written AFTER the strip, so it is unaffected.
+REVIEW_STRIPPED_NAMES: frozenset[str] = frozenset(
+    name.lower()
+    for name in (
+        "CLAUDE.md",
+        "CLAUDE.local.md",
+        ".claude",
+        ".mcp.json",
+        "AGENTS.md",
+        "AGENTS.override.md",
+        ".codex",
+        ".agents",
+        ".kiro",
+        ".amazonq",
+        "AmazonQ.md",
+    )
+)
+
+#: Exclude entries for the stripped names, so a copy recreated during the review (by PR test
+#: code, say) never shows up as an untracked file the reviewer then reasons about. Rooted by
+#: ``exclude_locally``'s leading ``/``; ``/**/`` matches at any depth including the root.
+REVIEW_STRIPPED_EXCLUDES: tuple[str, ...] = tuple(
+    f"**/{name}"
+    for name in (
+        "CLAUDE.md",
+        "CLAUDE.local.md",
+        ".claude/",
+        ".mcp.json",
+        "AGENTS.md",
+        "AGENTS.override.md",
+        ".codex/",
+        ".agents/",
+        ".kiro/",
+        ".amazonq/",
+        "AmazonQ.md",
+    )
+)
+
+#: Pathspecs for a COMMITTED review verdict at any depth (``:(glob)**/`` also matches the root).
+#: A tracked ``.forge/outcome.json`` on the PR head is a verdict the reviewed change wrote for
+#: itself; exclude entries do nothing for tracked files, so it is refused outright.
+TRACKED_OUTCOME_PATHSPECS: tuple[str, ...] = (
+    str(OUTCOME_FILE),
+    f":(glob)**/{OUTCOME_FILE}",
+)
+
 #: The only statuses the outcome protocol defines. Anything else is treated as "no verdict".
 #: ``success`` lets an agent attach its own one-line summary to a job that DID make the change,
 #: so ``result.outcome`` is populated on every deliberate finish, not only on no-ops.
@@ -1491,6 +1690,10 @@ def _read_review_outcome(workdir: Path) -> dict[str, Any]:
         ),
     }
     try:
+        # A symlinked verdict (or `.forge/`) is not one the reviewer wrote: the agent writes a
+        # plain file, and a link created by PR code could point at a verdict planted elsewhere.
+        if (workdir / ".forge").is_symlink() or (workdir / OUTCOME_FILE).is_symlink():
+            return failed_closed
         parsed = json.loads((workdir / OUTCOME_FILE).read_text())
     except Exception:
         return failed_closed
@@ -1528,6 +1731,101 @@ def _read_review_outcome(workdir: Path) -> dict[str, Any]:
         if isinstance(summary, str) and summary.strip()
         else "(no summary given)",
     }
+
+
+class HeadMoved(WorkspaceError):
+    """The PR head changed while the review was being prepared (CONTRACT §4.6).
+
+    Retryable, and deliberately silent on the PR: the push that moved the head triggers its
+    own review through the webhook, and a verdict posted now would attach to a sha whose diff
+    was not the one reviewed.
+    """
+
+    retryable = True
+
+
+def _require_head(pr: dict[str, Any], head_sha: str, pr_number: int) -> None:
+    """Raise :class:`HeadMoved` unless the PR record names exactly the checked-out sha.
+
+    An empty ``headSha`` fails too: a record that cannot say which commit it describes cannot
+    vouch for the diff either.
+    """
+    recorded = str(pr.get("headSha") or "")
+    if not head_sha or recorded != head_sha:
+        raise HeadMoved(
+            f"pull request #{pr_number} head moved during review setup (checked out "
+            f"{head_sha[:12] or '?'}, the PR now names {recorded[:12] or '?'}); the new head "
+            "is reviewed by its own webhook-triggered job"
+        )
+
+
+def _remove_path(path: Path) -> None:
+    """Delete a file, symlink, or directory WITHOUT following links.
+
+    A symlink is unlinked, never resolved, so a link committed to point outside the workspace
+    costs only itself. ``shutil.rmtree`` on a real directory uses the fd-based implementation on
+    Linux and does not follow symlinks inside the tree either.
+    """
+    if path.is_symlink() or not path.is_dir():
+        path.unlink(missing_ok=True)
+    else:
+        shutil.rmtree(path)
+
+
+def _strip_harness_project_config(workdir: Path) -> list[str]:
+    """Delete every :data:`REVIEW_STRIPPED_NAMES` entry from a review checkout.
+
+    Returns the removed paths, workspace-relative, so the caller can hide the deletions from
+    ``git status``. Walks without following symlinks (a symlinked directory is removed as a
+    link, never descended), and never enters ``.git``. Safe to delete outright: a review never
+    commits or pushes (§4.6). Raises :class:`WorkspaceError` when a deletion fails, because a
+    reviewer that starts with the PR's config half-removed must not start at all.
+    """
+    removed: list[str] = []
+    try:
+        for dirpath, dirnames, filenames in os.walk(workdir, topdown=True, followlinks=False):
+            current = Path(dirpath)
+            # Pruning dirnames in place is what stops os.walk descending into .git or into a
+            # directory that was just deleted.
+            for name in list(dirnames):
+                if name == ".git":
+                    dirnames.remove(name)
+                elif name.lower() in REVIEW_STRIPPED_NAMES:
+                    _remove_path(current / name)
+                    dirnames.remove(name)
+                    removed.append((current / name).relative_to(workdir).as_posix())
+            for name in filenames:
+                if name.lower() in REVIEW_STRIPPED_NAMES:
+                    _remove_path(current / name)
+                    removed.append((current / name).relative_to(workdir).as_posix())
+    except OSError as error:
+        raise WorkspaceError(
+            f"could not remove harness project config from the review checkout: {error}"
+        ) from error
+    return removed
+
+
+def _reset_review_scratch(workdir: Path) -> None:
+    """Give the review a clean, platform-owned ``.forge/`` scratch area (CONTRACT §4.6).
+
+    Before the harness starts: a ``.forge`` or ``.forge/review`` that is a symlink or a file is
+    removed (writes through it would land wherever the PR pointed it), any ``.forge/review/``
+    the PR committed is emptied so the reviewer's inputs are exactly the platform's, and any
+    existing ``.forge/outcome.json`` is deleted so the only verdict read later is one written
+    during this run.
+    """
+    forge_dir = workdir / ".forge"
+    try:
+        if forge_dir.is_symlink() or (forge_dir.exists() and not forge_dir.is_dir()):
+            _remove_path(forge_dir)
+        for scratch in (forge_dir / "review", workdir / OUTCOME_FILE):
+            if scratch.is_symlink() or scratch.exists():
+                _remove_path(scratch)
+        (forge_dir / "review").mkdir(parents=True, exist_ok=True)
+    except OSError as error:
+        raise WorkspaceError(
+            f"could not reset the review's .forge/ scratch area: {error}"
+        ) from error
 
 
 def _parse_cost(value: Any) -> float | None:

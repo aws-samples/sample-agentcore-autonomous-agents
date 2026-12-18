@@ -54,7 +54,9 @@ def _aws_credentials(monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setenv(key, value)
 
 
-def _seed(client: Any, job_id: str, status: str, repo: str = "acme/widgets") -> None:
+def _seed(
+    client: Any, job_id: str, status: str, repo: str = "acme/widgets", job_type: str = "author"
+) -> None:
     client.put_item(
         TableName=TABLE,
         Item={
@@ -63,6 +65,7 @@ def _seed(client: Any, job_id: str, status: str, repo: str = "acme/widgets") -> 
             "jobId": {"S": job_id},
             "status": {"S": status},
             "repo": {"S": repo},
+            "jobType": {"S": job_type},
         },
     )
 
@@ -89,7 +92,7 @@ def broker(monkeypatch: pytest.MonkeyPatch) -> Iterator[tuple[ModuleType, Any, l
 
         minted: list[str] = []
 
-        def fake_mint(secret: dict[str, str], *, repo: str) -> tuple[str, str]:
+        def fake_mint(secret: dict[str, str], *, repo: str, **_: Any) -> tuple[str, str]:
             assert secret["privateKey"] == PEM
             minted.append(repo)
             return f"ghs_minted_{len(minted)}", "2026-01-01T01:00:00Z"
@@ -199,6 +202,35 @@ def test_a_repository_the_job_does_not_target_is_refused_without_naming_the_real
     assert minted == []
 
 
+def test_a_repository_outside_the_stage_allowlist_is_refused_even_if_the_record_names_it(
+    broker: tuple[ModuleType, Any, list[str]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A job that rewrote its own record's `repo` must still not obtain a token for a
+    # repository the stage does not permit (T018): the allowlist is checked at mint time.
+    module, ddb, minted = broker
+    monkeypatch.setattr(module, "ALLOWED_REPOS", ("acme/*",))
+    _seed(ddb, JOB, "RUNNING", repo="victim/other")
+    error = _refusal(module, {"jobId": JOB, "repo": "victim/other"})
+    assert error["code"] == "RepoNotAllowed"
+    assert minted == []
+    # An allowed repository is unaffected.
+    _seed(ddb, JOB, "RUNNING", repo="acme/widgets")
+    assert "token" in module.lambda_handler({"jobId": JOB, "repo": "acme/widgets"}, None)
+
+
+def test_the_allowlist_is_read_from_the_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("FORGE_JOBS_TABLE", "t")
+    monkeypatch.setenv("FORGE_GIT_SECRET_ARN", "arn:aws:secretsmanager:us-east-1:1:secret:x")
+    monkeypatch.setenv("AWS_DEFAULT_REGION", "us-east-1")
+    monkeypatch.setenv("FORGE_ALLOWED_REPOS", " acme/* , other/one ,")
+    module = importlib.reload(importlib.import_module("broker.handler"))
+    try:
+        assert module.ALLOWED_REPOS == ("acme/*", "other/one")
+    finally:
+        monkeypatch.delenv("FORGE_ALLOWED_REPOS")
+        importlib.reload(module)
+
+
 def test_an_unknown_job_is_refused(broker: tuple[ModuleType, Any, list[str]]) -> None:
     module, _, minted = broker
     assert _refusal(module, {"jobId": OTHER_JOB, "repo": "acme/widgets"})["code"] == "JobNotFound"
@@ -277,6 +309,116 @@ def test_an_unsignable_key_names_the_exception_type_only(
     assert "forge configure --git" in error["message"]
 
 
+# ------------------------------------------------------------------ review tokens are read-only
+
+
+def test_a_review_job_gets_a_token_without_contents_write(
+    broker: tuple[ModuleType, Any, list[str]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A reviewer runs the reviewed PR's code; its token must not be able to push."""
+    module, ddb, _ = broker
+    asked: list[dict[str, str] | None] = []
+
+    def fake_mint(
+        secret: dict[str, str], *, repo: str, permissions: dict[str, str] | None = None
+    ) -> tuple[str, str]:
+        asked.append(permissions)
+        return "ghs_x", ""
+
+    monkeypatch.setattr(module, "_mint_installation_token", fake_mint)
+    _seed(ddb, JOB, "RUNNING", job_type="review")
+    module.lambda_handler({"jobId": JOB, "repo": "acme/widgets"}, None)
+    _seed(ddb, JOB, "RUNNING", job_type="author")
+    module.lambda_handler({"jobId": JOB, "repo": "acme/widgets"}, None)
+
+    review, author = asked
+    assert review == {"contents": "read", "pull_requests": "write", "statuses": "write"}
+    assert author is None, "author jobs keep the installation's full permissions"
+
+
+class _FakeResponse:
+    def __init__(self, body: dict[str, Any]) -> None:
+        self._body = json.dumps(body).encode()
+
+    def __enter__(self) -> _FakeResponse:
+        return self
+
+    def __exit__(self, *_: Any) -> None:
+        return None
+
+    def read(self) -> bytes:
+        return self._body
+
+
+def _real_mint(
+    module: ModuleType, monkeypatch: pytest.MonkeyPatch, statuses: list[int]
+) -> list[dict[str, Any]]:
+    """Wire the real mint to a fake GitHub that answers ``statuses`` in order."""
+    import urllib.error
+
+    sent: list[dict[str, Any]] = []
+    answers = iter(statuses)
+    monkeypatch.setattr(module.jwt, "encode", lambda *a, **k: "app-jwt")
+
+    def fake_urlopen(request: Any, timeout: float) -> _FakeResponse:
+        sent.append(json.loads(request.data))
+        status = next(answers)
+        if status != 201:
+            raise urllib.error.HTTPError(request.full_url, status, "refused", {}, None)
+        return _FakeResponse({"token": "ghs_real", "expires_at": "2026-01-01T01:00:00Z"})
+
+    monkeypatch.setattr(module.urllib.request, "urlopen", fake_urlopen)
+    return sent
+
+
+def test_the_narrowed_request_reaches_github(monkeypatch: pytest.MonkeyPatch) -> None:
+    module = importlib.import_module("broker.handler")
+    sent = _real_mint(module, monkeypatch, [201])
+    token, _ = module._mint_installation_token(
+        APP_SECRET, repo="acme/widgets", permissions=module.REVIEW_TOKEN_PERMISSIONS
+    )
+    assert token == "ghs_real"
+    assert sent == [
+        {"repositories": ["widgets"], "permissions": module.REVIEW_TOKEN_PERMISSIONS}
+    ]
+    # Author jobs send no permissions key at all (the installation's full set).
+    sent = _real_mint(module, monkeypatch, [201])
+    module._mint_installation_token(APP_SECRET, repo="acme/widgets")
+    assert sent == [{"repositories": ["widgets"]}]
+
+
+def test_an_app_without_commit_statuses_is_retried_once_narrower_never_wider(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    module = importlib.import_module("broker.handler")
+    sent = _real_mint(module, monkeypatch, [422, 201])
+    module._mint_installation_token(
+        APP_SECRET, repo="acme/widgets", permissions=module.REVIEW_TOKEN_PERMISSIONS
+    )
+    assert [body.get("permissions") for body in sent] == [
+        {"contents": "read", "pull_requests": "write", "statuses": "write"},
+        {"contents": "read", "pull_requests": "write"},
+    ]
+
+    # Refused again: a refusal, and still no request without a permissions narrowing.
+    sent = _real_mint(module, monkeypatch, [422, 422])
+    with pytest.raises(module.BrokerRefusal) as refused:
+        module._mint_installation_token(
+            APP_SECRET, repo="acme/widgets", permissions=module.REVIEW_TOKEN_PERMISSIONS
+        )
+    assert refused.value.code == "GitHubRefused"
+    assert all("permissions" in body for body in sent)
+    assert len(sent) == 2
+
+    # Other failures are not retried.
+    sent = _real_mint(module, monkeypatch, [403])
+    with pytest.raises(module.BrokerRefusal):
+        module._mint_installation_token(
+            APP_SECRET, repo="acme/widgets", permissions=module.REVIEW_TOKEN_PERMISSIONS
+        )
+    assert len(sent) == 1
+
+
 # ------------------------------------------------------------------ session attestation (ADR-0012)
 
 
@@ -292,7 +434,7 @@ def attesting_broker(
     monkeypatch.setenv("FORGE_REQUIRE_ATTESTATION", "true")
     module = importlib.reload(module)
 
-    def fake_mint(secret: dict[str, str], *, repo: str) -> tuple[str, str]:
+    def fake_mint(secret: dict[str, str], *, repo: str, **_: Any) -> tuple[str, str]:
         minted.append(repo)
         return f"ghs_minted_{len(minted)}", ""
 

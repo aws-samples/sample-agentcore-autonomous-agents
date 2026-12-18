@@ -322,3 +322,13 @@ def _isolate_aws(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("AWS_SESSION_TOKEN", "testing")
     monkeypatch.setenv("AWS_DEFAULT_REGION", "us-east-1")
     os.environ.pop("AWS_PROFILE", None)
+
+
+def test_build_runner_gives_the_artifact_store_this_job_id_and_the_lookup(server: Any) -> None:
+    # T006: the store stamps this job's id into every session/cache key it writes (the only
+    # segment the session-scoped role may PutObject under) and verifies other writers through
+    # the same lookup the runner uses, so both must be wired from the invocation's job id.
+    job_id = "11111111-2222-3333-4444-555555555555"
+    runner = server._build_runner("s" * 40, job_id)
+    assert runner.artifacts.job_id == job_id
+    assert runner.artifacts._lookup is runner.lookup

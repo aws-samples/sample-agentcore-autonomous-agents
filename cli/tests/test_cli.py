@@ -1338,6 +1338,30 @@ def test_logs_verbose_shows_the_tool_input(cli_env: None, api: respx.MockRouter)
     assert "pytest -x tests/" in verbose.output
 
 
+def test_terminal_control_sequences_in_server_text_never_reach_the_terminal(
+    cli_env: None, api: respx.MockRouter
+) -> None:
+    """Event text is written by whatever runs in a job's microVM. OSC (title, clipboard,
+    hyperlink) and CSI (clear, cursor moves) sequences must be stripped before printing."""
+    hostile = {
+        "seq": 2,
+        "at": "2026-10-23T10:02:00Z",
+        "type": "TOOL_USED",
+        "message": "ok\x1b]0;pwned\x07\x1b[2J\x1b]52;c;ZXZpbA==\x07\rdone\x9b31m",
+        "data": {"toolInput": "cat \x1b]8;;https://evil.example\x07x\x1b]8;;\x07\tok\nnext"},
+    }
+    api.get(f"/jobs/{JOB_ID}/events").respond(json={"items": [hostile], "lastSeq": 2})
+    for args in (["logs", JOB_ID, "--verbose"], ["logs", JOB_ID, "--json"]):
+        result = runner.invoke(main.app, args)
+        assert result.exit_code == 0
+        for control in ("\x1b", "\x07", "\r", "\x9b"):
+            assert control not in result.output, (args, control)
+    plain = runner.invoke(main.app, ["logs", JOB_ID, "--verbose"])
+    # The printable text survives.
+    assert "ok]0;pwned" in plain.output
+    assert "next" in plain.output
+
+
 # --- fan-out plans (§7) ----------------------------------------------------------------------
 
 

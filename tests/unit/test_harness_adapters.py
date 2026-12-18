@@ -173,6 +173,22 @@ def test_claude_fresh_run_does_not_fork() -> None:
     assert "--fork-session" not in argv
 
 
+def test_claude_review_jobs_load_user_settings_only() -> None:
+    # A review checkout is the PR head: project/local settings there (hooks, permissions, env)
+    # would let the change under review configure its own reviewer (CONTRACT §4.6).
+    argv = ClaudeAdapter().build_command(
+        make_job(jobType="review", reviewPr=7), Path("/work"), resume_id=None
+    )
+    assert argv.count("--setting-sources") == 1
+    assert _flag_value(argv, "--setting-sources") == "user"
+
+
+def test_claude_author_jobs_keep_the_default_setting_sources() -> None:
+    # A repository's own Claude config is a feature for the jobs that author in it.
+    argv = ClaudeAdapter().build_command(make_job(), Path("/work"), resume_id=None)
+    assert "--setting-sources" not in argv
+
+
 def test_claude_passes_the_budget_cap_exactly_once_as_a_plain_decimal() -> None:
     # CONTRACT §4.1: maxBudgetUsd is enforced natively by this harness via --max-budget-usd.
     argv = ClaudeAdapter().build_command(

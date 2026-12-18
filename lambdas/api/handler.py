@@ -681,6 +681,12 @@ def list_open_prs() -> Response:
     repo = _query_parameters().get("repo", "")
     if not _REPO_RE.fullmatch(repo):
         raise ApiError(400, "VALIDATION_ERROR", "repo must be in 'owner/name' form")
+    if not repo_is_allowed(repo, _allowed_repos()):
+        # Same bound as POST /jobs (T018): the platform credential is not used on a repo the
+        # stage does not permit, even just to list its pull requests.
+        raise ApiError(
+            403, "REPO_NOT_ALLOWED", f"repo {repo!r} is not in stage {_stage()}'s allowlist"
+        )
     try:
         token = github_client.resolve_token(_git_secret(), repo=repo)
         open_prs = github_client.open_forge_prs(token, repo)

@@ -1172,6 +1172,20 @@ def test_get_prs_requires_a_well_formed_repo(jobs_table: Any) -> None:
 # ------------------------------------------------- repository allowlist (threat-model T018)
 
 
+def test_get_prs_refuses_a_repo_outside_the_stage_allowlist_without_reading_github(
+    jobs_table: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("FORGE_ALLOWED_REPOS", "acme/allowed")
+
+    def must_not_be_called(*_: Any, **__: Any) -> str:
+        raise AssertionError("the platform credential was used on a disallowed repo")
+
+    monkeypatch.setattr(handler.github_client, "resolve_token", must_not_be_called)
+    status, body = call(http_event("GET", "/prs", query={"repo": "victim/other"}))
+    assert status == 403
+    assert body["error"]["code"] == "REPO_NOT_ALLOWED"
+
+
 def test_submit_refuses_a_repo_outside_the_stage_allowlist(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

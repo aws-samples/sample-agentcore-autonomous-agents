@@ -236,6 +236,13 @@ class RuntimeStack(cdk.Stack):
             environment={
                 "FORGE_JOBS_TABLE": jobs_table.table_name,
                 "FORGE_GIT_SECRET_ARN": git_secret.secret_arn,
+                # The stage allowlist again, at the point a token is minted (T018): a job record
+                # is not the only thing standing between a job and another repository's token.
+                **(
+                    {"FORGE_ALLOWED_REPOS": ",".join(self.config.allowed_repos)}
+                    if self.config.allowed_repos
+                    else {}
+                ),
                 **self._attestation_env(artifacts_bucket),
             },
             # No reserved concurrency: a mint is cheap and a job blocked on a throttled broker

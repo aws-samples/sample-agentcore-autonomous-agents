@@ -50,9 +50,18 @@ def s3() -> Iterator[Any]:
         yield client
 
 
+class _SameRepoLookup:
+    """Stands in for JobLookup: confirms JOB_ID as a job of owner/name (the writer)."""
+
+    def get_job(self, job_id: str) -> dict[str, Any] | None:
+        if job_id == JOB_ID:
+            return {"jobId": JOB_ID, "repo": "owner/name", "sessionKey": "owner/name"}
+        return None
+
+
 @pytest.fixture
 def store(s3: Any) -> ArtifactStore:
-    return ArtifactStore(BUCKET, "claude", client=s3)
+    return ArtifactStore(BUCKET, "claude", client=s3, job_id=JOB_ID, lookup=_SameRepoLookup())
 
 
 def _digest(value: str) -> str:
@@ -217,7 +226,9 @@ def test_save_session_then_restore_session_round_trips_a_directory_tree(
     # CONTRACT §3: manifest.json records {harness, sessionId, createdAt, jobId, workBranch}.
     assert manifest == metadata
     assert manifest["workBranch"] == "forge/11111111"
-    assert (restored_root / "config.json").read_text() == json.dumps({"sessionId": "s-1"})
+    # Only the harness's transcript subpaths travel (T006): a root-level config file is neither
+    # checkpointed nor restored.
+    assert not (restored_root / "config.json").exists()
     assert (
         restored_root / "projects" / "owner-name" / "transcript.jsonl"
     ).read_text() == '{"turn":1}\n'
@@ -229,7 +240,8 @@ def test_save_session_writes_both_the_tarball_and_the_manifest(
 ) -> None:
     state = _make_state_dir(tmp_path)
     store.save_session("owner/name", state, {"harness": "claude"})
-    prefix = store.session_prefix("owner/name")
+    # Writer provenance: checkpoints live under the writing job's id (T006).
+    prefix = f"{store.session_prefix('owner/name')}{JOB_ID}/"
     assert _keys(s3) == [f"{prefix}manifest.json", f"{prefix}state.tar.gz"]
 
 
@@ -256,7 +268,7 @@ def test_restore_session_returns_none_on_a_miss_rather_than_raising(
 def test_restore_session_returns_none_when_the_archive_is_unreadable(
     store: ArtifactStore, s3: Any, tmp_path: Path
 ) -> None:
-    prefix = store.session_prefix("owner/name")
+    prefix = f"{store.session_prefix('owner/name')}{JOB_ID}/"
     s3.put_object(Bucket=BUCKET, Key=f"{prefix}manifest.json", Body=b'{"harness":"claude"}')
     s3.put_object(Bucket=BUCKET, Key=f"{prefix}state.tar.gz", Body=b"not a gzip stream")
     assert store.restore_session("owner/name", tmp_path / "state") is None
@@ -265,7 +277,7 @@ def test_restore_session_returns_none_when_the_archive_is_unreadable(
 def test_restore_session_returns_none_when_only_the_tarball_exists(
     store: ArtifactStore, s3: Any, tmp_path: Path
 ) -> None:
-    prefix = store.session_prefix("owner/name")
+    prefix = f"{store.session_prefix('owner/name')}{JOB_ID}/"
     s3.put_object(Bucket=BUCKET, Key=f"{prefix}state.tar.gz", Body=b"x")
     assert store.restore_session("owner/name", tmp_path / "state") is None
 

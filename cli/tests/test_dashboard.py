@@ -412,6 +412,23 @@ def test_no_response_ever_carries_a_cors_header(served: Served) -> None:
     assert responses[-1].status_code == 405
 
 
+def test_every_response_carries_a_strict_content_security_policy(served: Served) -> None:
+    """Job and PR text shown by the SPA is written by code running in a job: a strict CSP
+    with no 'unsafe-inline' is the backstop if any of it ever reaches the DOM as markup."""
+    for response in (
+        served.get("/"),
+        served.get("/assets/app-abc123.js"),
+        served.get("/api/jobs"),
+        served.get("/does-not-exist"),
+    ):
+        policy = response.headers.get("Content-Security-Policy", "")
+        directives = {d.strip().split()[0]: d.strip() for d in policy.split(";") if d.strip()}
+        assert directives.get("script-src") == "script-src 'self'", response.request.url
+        assert directives.get("frame-ancestors") == "frame-ancestors 'none'"
+        assert directives.get("object-src") == "object-src 'none'"
+        assert "unsafe-inline" not in policy and "unsafe-eval" not in policy
+
+
 # --- §8.2.5: ephemeral port -----------------------------------------------------------------
 
 
